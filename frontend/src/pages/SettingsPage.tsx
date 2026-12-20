@@ -1,5 +1,5 @@
-import { useState } from 'react';
-import { Sun, Rocket, Palette, Download, LogOut, Check } from 'lucide-react';
+import { useEffect, useState } from 'react';
+import { Sun, Rocket, Palette, Download, LogOut, Check, Bell } from 'lucide-react';
 import { api } from '../api';
 import { Btn, Card, Field, inputCls, inputStyle } from '../components/ui';
 
@@ -19,6 +19,23 @@ function lsGet(k: string, fb: string): string {
 }
 function lsSet(k: string, v: string) { try { localStorage.setItem(k, v); } catch { /* ignore */ } }
 
+function NotifToggle({ label, desc, value, onChange }: { label: string; desc: string; value: boolean; onChange: (v: boolean) => void }) {
+  return (
+    <div className="flex items-center justify-between gap-3 rounded-xl px-3 py-2.5" style={{ background: 'var(--accent-soft)' }}>
+      <div>
+        <p className="text-sm font-semibold">{label}</p>
+        <p className="text-[11px]" style={{ color: 'var(--text-muted)' }}>{desc}</p>
+      </div>
+      <button type="button" role="switch" aria-checked={value} aria-label={label} onClick={() => onChange(!value)}
+        className="relative h-6 w-11 shrink-0 rounded-full transition"
+        style={{ background: value ? 'var(--accent)' : 'var(--ring-track)' }}>
+        <span className="absolute top-0.5 h-5 w-5 rounded-full bg-white shadow transition-all"
+          style={{ left: value ? 'calc(100% - 22px)' : '2px' }} />
+      </button>
+    </div>
+  );
+}
+
 export function SettingsPage({
   theme, setTheme, onLogout, notify,
 }: {
@@ -32,9 +49,47 @@ export function SettingsPage({
     return Number.isNaN(i) ? 0 : i;
   });
   const [focusMins, setFocusMins] = useState(lsGet('lifeos-default-focus', '25'));
-  const [quietStart, setQuietStart] = useState(lsGet('lifeos-quiet-start', '22:00'));
-  const [quietEnd, setQuietEnd] = useState(lsGet('lifeos-quiet-end', '07:00'));
   const [exporting, setExporting] = useState(false);
+  // Backend notification settings (Phase 6+7); defaults shown if fetch fails.
+  const [quietStart, setQuietStart] = useState('23:00');
+  const [quietEnd, setQuietEnd] = useState('07:00');
+  const [notifyDeadline, setNotifyDeadline] = useState(true);
+  const [notifyChallenge, setNotifyChallenge] = useState(true);
+  const [notifyStreak, setNotifyStreak] = useState(true);
+  const [notifyMission, setNotifyMission] = useState(true);
+  const [savingNotifs, setSavingNotifs] = useState(false);
+
+  useEffect(() => {
+    let cancelled = false;
+    api.getNotificationSettings().then((s) => {
+      if (cancelled || !s) return;
+      if (s.quiet_start) setQuietStart(s.quiet_start);
+      if (s.quiet_end) setQuietEnd(s.quiet_end);
+      if (typeof s.notify_deadline_reminders === 'boolean') setNotifyDeadline(s.notify_deadline_reminders);
+      if (typeof s.notify_challenge_ready === 'boolean') setNotifyChallenge(s.notify_challenge_ready);
+      if (typeof s.notify_streak_risk === 'boolean') setNotifyStreak(s.notify_streak_risk);
+      if (typeof s.notify_mission_ready === 'boolean') setNotifyMission(s.notify_mission_ready);
+    }).catch(() => { /* fallback defaults already shown */ });
+    return () => { cancelled = true; };
+  }, []);
+
+  async function saveNotifications() {
+    setSavingNotifs(true);
+    try {
+      const s = await api.putNotificationSettings({
+        quiet_start: quietStart, quiet_end: quietEnd,
+        notify_deadline_reminders: notifyDeadline,
+        notify_challenge_ready: notifyChallenge,
+        notify_streak_risk: notifyStreak,
+        notify_mission_ready: notifyMission,
+      });
+      if (s?.quiet_start) setQuietStart(s.quiet_start);
+      if (s?.quiet_end) setQuietEnd(s.quiet_end);
+      notify('Notification settings saved');
+    } catch (e) {
+      notify(e instanceof Error ? e.message : 'Could not save notification settings', 'error');
+    } finally { setSavingNotifs(false); }
+  }
 
   function applyAccent(idx: number) {
     setAccentIdx(idx);
@@ -46,10 +101,8 @@ export function SettingsPage({
   }
 
   function savePrefs() {
-    // MVP-local settings (persisted in this browser; backend sync is a later phase).
+    // MVP-local settings (persisted in this browser).
     lsSet('lifeos-default-focus', focusMins);
-    lsSet('lifeos-quiet-start', quietStart);
-    lsSet('lifeos-quiet-end', quietEnd);
     notify('Settings saved');
   }
 
@@ -129,16 +182,32 @@ export function SettingsPage({
       </Card>
 
       <Card>
-        <h3 className="mb-3 text-sm font-bold uppercase tracking-wide" style={{ color: 'var(--text-muted)' }}>Preferences (saved locally — MVP)</h3>
-        <div className="grid gap-3 sm:grid-cols-3">
-          <Field label="Default focus (min)">
-            <input type="number" min="1" max="480" value={focusMins} onChange={(e) => setFocusMins(e.target.value)} className={inputCls} style={inputStyle} />
-          </Field>
+        <h3 className="mb-1 flex items-center gap-2 text-sm font-bold uppercase tracking-wide" style={{ color: 'var(--text-muted)' }}>
+          <Bell size={15} style={{ color: 'var(--accent)' }} /> Notifications
+        </h3>
+        <p className="mb-3 text-xs" style={{ color: 'var(--text-muted)' }}>Saved to your account. Quiet hours suppress reminders during those times.</p>
+        <div className="space-y-2.5">
+          <NotifToggle label="Deadline reminders" desc="Tasks due within 2 hours" value={notifyDeadline} onChange={setNotifyDeadline} />
+          <NotifToggle label="Challenge ready" desc="A daily challenge is ready to claim" value={notifyChallenge} onChange={setNotifyChallenge} />
+          <NotifToggle label="Streak at risk" desc="Evening nudge when today has no completion yet" value={notifyStreak} onChange={setNotifyStreak} />
+          <NotifToggle label="Mission ready" desc="A weekly mission is ready to claim" value={notifyMission} onChange={setNotifyMission} />
+        </div>
+        <div className="mt-4 grid gap-3 sm:grid-cols-2">
           <Field label="Quiet hours from">
             <input type="time" value={quietStart} onChange={(e) => setQuietStart(e.target.value)} className={inputCls} style={inputStyle} />
           </Field>
           <Field label="Quiet hours to">
             <input type="time" value={quietEnd} onChange={(e) => setQuietEnd(e.target.value)} className={inputCls} style={inputStyle} />
+          </Field>
+        </div>
+        <div className="mt-3"><Btn onClick={() => void saveNotifications()} disabled={savingNotifs}>{savingNotifs ? 'Saving…' : 'Save notifications'}</Btn></div>
+      </Card>
+
+      <Card>
+        <h3 className="mb-3 text-sm font-bold uppercase tracking-wide" style={{ color: 'var(--text-muted)' }}>Preferences (saved locally — MVP)</h3>
+        <div className="grid gap-3 sm:grid-cols-3">
+          <Field label="Default focus (min)">
+            <input type="number" min="1" max="480" value={focusMins} onChange={(e) => setFocusMins(e.target.value)} className={inputCls} style={inputStyle} />
           </Field>
         </div>
         <div className="mt-3"><Btn onClick={savePrefs}>Save settings</Btn></div>

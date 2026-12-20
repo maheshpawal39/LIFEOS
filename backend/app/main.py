@@ -1,4 +1,4 @@
-import os, math, hashlib, hmac, secrets, random, datetime as dtmod
+import os, math, hashlib, hmac, secrets, random, re, json, datetime as dtmod
 from datetime import datetime, timedelta, timezone, date
 from typing import Optional, Any, List
 
@@ -10,12 +10,13 @@ from sqlalchemy import func
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
-from .database import Base, engine, get_db
+from .database import Base, engine, get_db, ensure_notifications_dedupe_key
 from .models import (User, Category, Task, Subtask, FocusSession, Goal, Habit, HabitLog,
                      AccountabilityRule, ConsequenceLog, XPTransaction, Notification, StreakFreeze,
-                     UserReward, utcnow)
+                     UserReward, UserSettings, utcnow)
 
 Base.metadata.create_all(bind=engine)
+ensure_notifications_dedupe_key()
 
 SECRET = os.environ.get("LIFEOS_JWT_SECRET", "dev-only-secret-change-me-before-deploy-lifeos-0123456789")
 PRIORITIES = ["Low", "Medium", "High", "Critical"]
@@ -229,7 +230,8 @@ def ser_consequence(c):
 
 def ser_notification(n):
     return {"id": n.id, "message": n.message, "kind": n.kind, "task_id": n.task_id,
-            "read_at": fmt(n.read_at), "read": n.read_at is not None, "created_at": fmt(n.created_at), "user_id": n.user_id}
+            "read_at": fmt(n.read_at), "read": n.read_at is not None, "created_at": fmt(n.created_at), "user_id": n.user_id,
+            "dedupe_key": getattr(n, "dedupe_key", None)}
 
 def ser_goal(g):
     return {"id": g.id, "title": g.title, "kind": g.kind, "target": g.target, "unit": g.unit,
@@ -579,6 +581,260 @@ def claim_response(db, user_id, awarded, leveled_up, already=False, extra=None):
         out.update(extra)
     return out
 
+# ---------- Phase 6+7 helpers (settings / notifications engine / coach) ----------
+TIME_RE = re.compile(r"^([01]\d|2[0-3]):[0-5]\d$")
+
+def get_or_create_settings(db, user_id):
+    s = db.query(UserSettings).filter(UserSettings.user_id == user_id).first()
+    if not s:
+        s = UserSettings(user_id=user_id, quiet_start="23:00", quiet_end="07:00",
+                         notify_deadline_reminders=True, notify_challenge_ready=True,
+                         notify_streak_risk=True, notify_mission_ready=True, last_seen_level=1)
+        db.add(s)
+        db.flush()
+    return s
+
+def ser_settings(s):
+    return {"user_id": s.user_id, "quiet_start": s.quiet_start, "quiet_end": s.quiet_end,
+            "notify_deadline_reminders": bool(s.notify_deadline_reminders),
+            "notify_challenge_ready": bool(s.notify_challenge_ready),
+            "notify_streak_risk": bool(s.notify_streak_risk),
+            "notify_mission_ready": bool(s.notify_mission_ready),
+            "last_seen_level": int(s.last_seen_level or 1)}
+
+def _hm_minutes(value):
+    try:
+        hh, mm = str(value).split(":")
+        return int(hh) * 60 + int(mm)
+    except Exception:
+        return None
+
+def in_quiet_hours(settings, now=None):
+    """Quiet rule (UTC HH:MM): start<=end -> quiet when start<=t<end;
+    start>end -> t>=start OR t<end; start==end -> never quiet.
+    `settings` may be a UserSettings row or a settings dict."""
+    if now is None:
+        now = now_utc()
+    if isinstance(settings, dict):
+        start_v, end_v = settings.get("quiet_start"), settings.get("quiet_end")
+    else:
+        start_v, end_v = getattr(settings, "quiet_start", None), getattr(settings, "quiet_end", None)
+    start = _hm_minutes(start_v)
+    end = _hm_minutes(end_v)
+    if start is None or end is None or start == end:
+        return False
+    t = now.hour * 60 + now.minute
+    if start < end:
+        return start <= t < end
+    return t >= start or t < end
+
+def claimable_breakdown(db, user, today=None):
+    """Ready-but-unclaimed rewards: picked challenges + weekly missions +
+    unlocked-unclaimed achievements. Returns count + first keys (coach/dashboard reuse)."""
+    if today is None:
+        today = now_utc().date()
+    metrics = today_metrics(db, user.id, today)
+    ch_keys = []
+    for tpl in picked_challenges(user.id, today):
+        _p, completed = challenge_progress(tpl, metrics)
+        if completed and not challenge_claimed(db, user.id, today, tpl["key"]):
+            ch_keys.append(tpl["key"])
+    ws, we = week_range(today)
+    mm = mission_metrics(db, user.id, ws, we)
+    mi_keys = []
+    for tpl in MISSION_TEMPLATES:
+        _p, completed = mm[tpl["key"]]
+        if completed and not mission_claimed(db, user.id, ws, tpl["key"]):
+            mi_keys.append(tpl["key"])
+    ach_keys = [a["key"] for a in achievements(db, user) if a["unlocked"] and not a["claimed"]]
+    return {"count": len(ch_keys) + len(mi_keys) + len(ach_keys),
+            "challenge_key": ch_keys[0] if ch_keys else None,
+            "mission_key": mi_keys[0] if mi_keys else None,
+            "achievement_key": ach_keys[0] if ach_keys else None,
+            "challenge_keys": ch_keys, "mission_keys": mi_keys, "achievement_keys": ach_keys}
+
+NEXT_TASK_STATUSES = ("backlog", "todo", "in_progress")
+
+def next_task(db, user_id):
+    """Low-time next task. Returns {"task": Task|None, "reason": str}.
+    Order: 1 in_progress(earliest deadline) 2 overdue earliest 3 due-today
+    High/Critical earliest 4 any due-today earliest 5 High/Critical
+    backlog/todo earliest 6 any backlog/todo earliest. Statuses: backlog|todo|in_progress."""
+    now = now_utc()
+    today = now.date()
+    tasks = db.query(Task).filter(Task.user_id == user_id, Task.status.in_(list(NEXT_TASK_STATUSES))).all()
+
+    def sort_key(t):
+        return (t.deadline is None, t.deadline or datetime.min, t.created_at or datetime.min, t.id)
+
+    def pick(cands):
+        return sorted(cands, key=sort_key)[0] if cands else None
+
+    in_prog = [t for t in tasks if t.status == "in_progress"]
+    if in_prog:
+        return {"task": pick(in_prog), "reason": "In progress"}
+    overdue = [t for t in tasks if t.deadline and t.deadline < now]
+    if overdue:
+        return {"task": pick(overdue), "reason": "Overdue"}
+    due_today = [t for t in tasks if t.deadline and t.deadline.date() == today]
+    hc_today = [t for t in due_today if (t.priority or "") in ("High", "Critical")]
+    if hc_today:
+        return {"task": pick(hc_today), "reason": "Due today"}
+    if due_today:
+        return {"task": pick(due_today), "reason": "Due today"}
+    hc = [t for t in tasks if t.status in ("backlog", "todo") and (t.priority or "") in ("High", "Critical")]
+    if hc:
+        return {"task": pick(hc), "reason": "High priority"}
+    rest = [t for t in tasks if t.status in ("backlog", "todo")]
+    if rest:
+        return {"task": pick(rest), "reason": "Next up"}
+    return {"task": None, "reason": "No upcoming tasks"}
+
+def ser_next_task(db, nt):
+    t = nt.get("task") if nt else None
+    return {"task": ser_task(db, t) if t else None, "reason": (nt.get("reason") if nt else "No upcoming tasks")}
+
+def evaluate_notifications(db, user_id):
+    """Notification engine (Phase 6+7). Generates challenge_ready / mission_ready /
+    streak_risk / deadline_soon / level_up, each respecting prefs; ALL suppressed
+    during quiet hours (level_up last_seen update is deferred until quiet ends,
+    so the level-up notification is not silently lost). Dedupe keys prefix the
+    user id (spec: `user:{id}:challenge_ready:{date}:{key}` etc.); insert skipped
+    if the key already exists -> idempotent. Commits; returns created Notification rows.
+    NOTE: accountability consequence notifications are created by
+    evaluate_accountability regardless of quiet/prefs (documented exception)."""
+    settings = get_or_create_settings(db, user_id)
+    now = now_utc()
+    today = now.date()
+    created = []
+
+    def try_create(kind, message, dedupe_key, task_id=None):
+        exists = db.query(Notification).filter(Notification.user_id == user_id,
+                                                Notification.dedupe_key == dedupe_key).first()
+        if exists:
+            return None
+        n = Notification(user_id=user_id, kind=kind, message=message, task_id=task_id, dedupe_key=dedupe_key)
+        db.add(n)
+        db.flush()
+        created.append(n)
+        return n
+
+    quiet = in_quiet_hours(settings, now)
+    # level_up (no pref flag; still quiet-suppressed)
+    _xp, lvl, _tn, _pg = xp_meta(db, user_id)
+    last_seen = settings.last_seen_level if settings.last_seen_level is not None else 1
+    if lvl > last_seen and not quiet:
+        if last_seen >= 1:
+            try_create("level_up", f"Level up! You reached level {lvl}.",
+                       f"user:{user_id}:level_up:{lvl}")
+        settings.last_seen_level = lvl
+    if quiet:
+        db.commit()
+        return created
+
+    # challenge_ready
+    if settings.notify_challenge_ready:
+        metrics = today_metrics(db, user_id, today)
+        for tpl in picked_challenges(user_id, today):
+            _p, completed = challenge_progress(tpl, metrics)
+            if completed and not challenge_claimed(db, user_id, today, tpl["key"]):
+                try_create("challenge_ready",
+                           f"Challenge ready: {tpl['title']} (+{tpl['xp_reward']} XP) — claim your reward!",
+                           f"user:{user_id}:challenge_ready:{today.isoformat()}:{tpl['key']}")
+    # mission_ready
+    if settings.notify_mission_ready:
+        ws, we = week_range(today)
+        mm = mission_metrics(db, user_id, ws, we)
+        for tpl in MISSION_TEMPLATES:
+            _p, completed = mm[tpl["key"]]
+            if completed and not mission_claimed(db, user_id, ws, tpl["key"]):
+                try_create("mission_ready",
+                           f"Mission ready: {tpl['title']} (+{tpl['xp_reward']} XP) — claim your reward!",
+                           f"user:{user_id}:mission_ready:{ws.isoformat()}:{tpl['key']}")
+    # streak_risk (UTC hour >= 17 only)
+    if settings.notify_streak_risk and now.hour >= 17:
+        streak, _best, _prod = streak_values(db, user_id, None, today)
+        tasks = db.query(Task).filter(Task.user_id == user_id).all()
+        completions_today = sum(1 for t in tasks if t.completed_at and t.completed_at.date() == today)
+        if streak >= 2 and completions_today == 0:
+            try_create("streak_risk",
+                       f"Streak at risk: complete a task today to keep your {streak}-day streak alive.",
+                       f"user:{user_id}:streak_risk:{today.isoformat()}")
+    # deadline_soon (within (now, now+2h])
+    if settings.notify_deadline_reminders:
+        tasks = db.query(Task).filter(Task.user_id == user_id).all()
+        horizon = now + timedelta(hours=2)
+        for t in tasks:
+            if t.status in ("completed", "cancelled") or not t.deadline:
+                continue
+            if now < t.deadline <= horizon:
+                dl_iso = fmt(t.deadline)
+                try_create("deadline_soon",
+                           f"Deadline soon: '{t.title}' is due at {dl_iso}.",
+                           f"user:{user_id}:deadline_soon:{t.id}:{dl_iso}",
+                           task_id=t.id)
+    db.commit()
+    return created
+
+# ---------- analytics calculators (shared by /analytics and /coach/insights) ----------
+def week_over_week_counts(tasks, today=None):
+    """7d windows by completed_at date: this = [today-6 .. today], last = [today-13 .. today-7]."""
+    if today is None:
+        today = now_utc().date()
+    this_start = today - timedelta(days=6)
+    last_start = today - timedelta(days=13)
+    last_end = today - timedelta(days=7)
+    this_n = last_n = 0
+    for t in tasks:
+        if not t.completed_at:
+            continue
+        d = t.completed_at.date()
+        if this_start <= d <= today:
+            this_n += 1
+        elif last_start <= d <= last_end:
+            last_n += 1
+    return this_n, last_n
+
+def best_hour_calc(db, user_id, now=None):
+    """Last-30d focus minutes by started_at hour. Returns (best|None, total_minutes).
+    best is None when total < 60 minutes."""
+    if now is None:
+        now = now_utc()
+    cutoff = now - timedelta(days=30)
+    sessions = db.query(FocusSession).filter(FocusSession.user_id == user_id, FocusSession.status == "completed",
+                                             FocusSession.mode.in_(FOCUS_LIKE)).all()
+    per_hour = {h: 0 for h in range(24)}
+    total_secs = 0
+    for s in sessions:
+        if not s.started_at or s.started_at < cutoff:
+            continue
+        secs = focus_secs_of(s)
+        total_secs += secs
+        per_hour[s.started_at.hour] += secs
+    total_minutes = total_secs // 60
+    if total_minutes < 60:
+        return None, total_minutes
+    peak_hour = max(range(24), key=lambda h: per_hour[h])  # earliest hour wins ties
+    return {"hour": peak_hour, "minutes": per_hour[peak_hour] // 60}, total_minutes
+
+def estimate_accuracy_calc(tasks):
+    """Over completed tasks with estimated>=10 & actual>0.
+    Returns (pct_int|None, avg_ratio|None, n). pct None when n<3."""
+    ratios = []
+    for t in tasks:
+        if t.status != "completed":
+            continue
+        est = t.estimated_minutes or 0
+        act = t.actual_minutes or 0
+        if est >= 10 and act > 0:
+            ratios.append(act / est)
+    n = len(ratios)
+    if n == 0:
+        return None, None, 0
+    avg = sum(ratios) / n
+    pct = int(round(avg * 100)) if n >= 3 else None
+    return pct, avg, n
+
 # ---------- accountability evaluate ----------
 def evaluate_accountability(db, user_id):
     now = now_utc()
@@ -709,6 +965,14 @@ class CategoryIn(BaseModel):
 
 class FreezeApplyIn(BaseModel):
     date: str
+
+class SettingsIn(BaseModel):
+    quiet_start: Optional[str] = None
+    quiet_end: Optional[str] = None
+    notify_deadline_reminders: Optional[bool] = None
+    notify_challenge_ready: Optional[bool] = None
+    notify_streak_risk: Optional[bool] = None
+    notify_mission_ready: Optional[bool] = None
 
 # ---------- routes ----------
 @app.get("/")
@@ -1083,6 +1347,10 @@ def dashboard(user: User = Depends(get_current_user), db: Session = Depends(get_
         evaluate_accountability(db, user.id)
     except Exception:
         db.rollback()
+    try:
+        evaluate_notifications(db, user.id)
+    except Exception:
+        db.rollback()
     now = now_utc(); today = now.date()
     xp, lvl, to_next, prog = xp_meta(db, user.id)
     tasks = db.query(Task).filter(Task.user_id == user.id).all()
@@ -1101,6 +1369,7 @@ def dashboard(user: User = Depends(get_current_user), db: Session = Depends(get_
     overdue.sort(key=lambda t: t.deadline)
     unread = db.query(Notification).filter(Notification.user_id == user.id, Notification.read_at == None).count()  # noqa
     weekly = weekly_stats(db, user.id, 7)
+    breakdown = claimable_breakdown(db, user, today)
     return {
         "date": today.isoformat(), "total_xp": xp, "level": lvl, "xp_to_next_level": to_next,
         "level_progress": prog, "streak_days": streak, "productivity_score": productivity,
@@ -1113,6 +1382,9 @@ def dashboard(user: User = Depends(get_current_user), db: Session = Depends(get_
         "achievements": achievements(db, user),
         "streak_freezes_available": available_freezes_count(db, user.id),
         "available_streak_freezes": available_freezes_count(db, user.id),
+        "claimable_count": breakdown["count"],
+        "streak_at_risk": bool(streak >= 2 and today_done == 0),
+        "next_task": ser_next_task(db, next_task(db, user.id)),
     }
 
 @app.get("/analytics")
@@ -1153,12 +1425,20 @@ def analytics(user: User = Depends(get_current_user), db: Session = Depends(get_
         heatmap.append({"date": d.isoformat(), "count": comp_by_date.get(d, 0)})
     missed = db.query(ConsequenceLog).filter(ConsequenceLog.user_id == user.id).count()
     completion_rate = round((done_count / len(non_cancelled) * 100) if non_cancelled else 0, 1)
+    wow_this, wow_last = week_over_week_counts(tasks, today)
+    delta_pct = None if wow_last == 0 else round((wow_this - wow_last) / wow_last * 100, 1)
+    bh, _bh_total = best_hour_calc(db, user.id, now)
+    est_pct, _avg_ratio, _est_n = estimate_accuracy_calc(tasks)
     return {
         "weekly": weekly_stats(db, user.id, 7),
         "category": {"done": done_count, "total": len(tasks), "by_category": by_cat},
         "focus_by_hour": focus_by_hour, "heatmap": heatmap,
         "totals": {"tasks_completed": done_count, "focus_minutes": total_focus_secs // 60,
                    "missed_deadlines": missed, "completion_rate": completion_rate},
+        "week_over_week": {"this_completed": wow_this, "last_completed": wow_last, "delta_pct": delta_pct},
+        "best_hour": bh,
+        "estimate_accuracy_pct": est_pct,
+        "completed_today": sum(1 for t in tasks if t.completed_at and t.completed_at.date() == today),
     }
 
 # notifications
@@ -1188,6 +1468,43 @@ def read_notification(nid: int, user: User = Depends(get_current_user), db: Sess
         n.read_at = now_utc()
     db.commit(); db.refresh(n)
     return ser_notification(n)
+
+@app.post("/notifications/evaluate")
+def evaluate_notifications_route(user: User = Depends(get_current_user), db: Session = Depends(get_db)):
+    created = evaluate_notifications(db, user.id)
+    return {"created": len(created), "notifications": [ser_notification(n) for n in created]}
+
+# notification settings
+@app.get("/settings/notifications")
+def get_notification_settings(user: User = Depends(get_current_user), db: Session = Depends(get_db)):
+    s = get_or_create_settings(db, user.id)
+    db.commit()
+    db.refresh(s)
+    return ser_settings(s)
+
+@app.put("/settings/notifications")
+def put_notification_settings(body: SettingsIn, user: User = Depends(get_current_user), db: Session = Depends(get_db)):
+    s = get_or_create_settings(db, user.id)
+    fields = body.model_fields_set
+    if "quiet_start" in fields:
+        if not body.quiet_start or not TIME_RE.match(body.quiet_start):
+            raise HTTPException(status_code=400, detail="invalid quiet_start (expected HH:MM)")
+        s.quiet_start = body.quiet_start
+    if "quiet_end" in fields:
+        if not body.quiet_end or not TIME_RE.match(body.quiet_end):
+            raise HTTPException(status_code=400, detail="invalid quiet_end (expected HH:MM)")
+        s.quiet_end = body.quiet_end
+    if "notify_deadline_reminders" in fields and body.notify_deadline_reminders is not None:
+        s.notify_deadline_reminders = bool(body.notify_deadline_reminders)
+    if "notify_challenge_ready" in fields and body.notify_challenge_ready is not None:
+        s.notify_challenge_ready = bool(body.notify_challenge_ready)
+    if "notify_streak_risk" in fields and body.notify_streak_risk is not None:
+        s.notify_streak_risk = bool(body.notify_streak_risk)
+    if "notify_mission_ready" in fields and body.notify_mission_ready is not None:
+        s.notify_mission_ready = bool(body.notify_mission_ready)
+    db.commit()
+    db.refresh(s)
+    return ser_settings(s)
 
 # goals
 @app.get("/goals")
@@ -1468,6 +1785,153 @@ def claim_reward(key: str, user: User = Depends(get_current_user), db: Session =
             already = True
     return {"key": key, "title": r["title"], "kind": r["kind"], "unlock_level": r["unlock_level"],
             "icon": r["icon"], "unlocked": True, "owned": True, "already_owned": already, "claimed": True}
+
+# ---------- coach (Phase 6+7) ----------
+def _coach_action(label, kind, task_id=None, challenge_key=None, mission_key=None, achievement_key=None):
+    return {"label": label, "kind": kind, "task_id": task_id, "challenge_key": challenge_key,
+            "mission_key": mission_key, "achievement_key": achievement_key}
+
+@app.get("/coach/insights")
+def coach_insights(user: User = Depends(get_current_user), db: Session = Depends(get_db)):
+    """Rule-based coach (max 5, priority order: streak_risk -> overdue -> claimable ->
+    focus_suggestion -> trend -> best_hour -> estimate_accuracy). Optional LLM
+    summary when LIFEOS_AI_API_KEY is set; any failure falls back to rules only.
+    Never calls the network when the key is absent."""
+    now = now_utc()
+    today = now.date()
+    tasks = db.query(Task).filter(Task.user_id == user.id).all()
+    nt = next_task(db, user.id)
+    nt_task = nt.get("task")
+    insights = []
+
+    def add(kind, title, detail, severity, action):
+        insights.append({"id": kind, "kind": kind, "title": title, "detail": detail,
+                         "severity": severity, "action": action})
+
+    # 1 streak_risk
+    streak, _best, _prod = streak_values(db, user.id, tasks, today)
+    today_done = sum(1 for t in tasks if t.completed_at and t.completed_at.date() == today)
+    if streak >= 2 and today_done == 0 and nt_task is not None:
+        add("streak_risk", "Streak at risk",
+            f"Complete a task today to keep your {streak}-day streak alive.",
+            "warning", _coach_action("Complete next task", "complete_task", task_id=nt_task.id))
+
+    # 2 overdue
+    overdue = [t for t in tasks if t.status not in ("completed", "cancelled") and t.deadline and t.deadline < now]
+    overdue.sort(key=lambda t: (t.deadline, t.created_at or datetime.min, t.id))
+    if overdue:
+        oldest = overdue[0]
+        if len(overdue) >= 3:
+            action = _coach_action("Create recovery task", "create_recovery_task", task_id=oldest.id)
+        else:
+            focus_target = nt_task if nt_task is not None else oldest
+            action = _coach_action("Start focus", "start_focus", task_id=focus_target.id)
+        add("overdue", f"{len(overdue)} overdue task(s)",
+            f"Oldest overdue: {oldest.title} (due {fmt(oldest.deadline)}).",
+            "warning", action)
+
+    # 3 claimable
+    breakdown = claimable_breakdown(db, user, today)
+    if breakdown["count"] > 0:
+        if breakdown["challenge_key"]:
+            action = _coach_action("Claim reward", "claim_challenge", challenge_key=breakdown["challenge_key"])
+        elif breakdown["mission_key"]:
+            action = _coach_action("Claim reward", "claim_mission", mission_key=breakdown["mission_key"])
+        elif breakdown["achievement_key"]:
+            action = _coach_action("Claim reward", "claim_achievement", achievement_key=breakdown["achievement_key"])
+        else:
+            action = _coach_action("View rewards", "open_achievements")
+        add("claimable", f"{breakdown['count']} reward(s) ready to claim",
+            "You have rewards waiting — claim them in one tap.",
+            "good", action)
+
+    # 4 focus_suggestion
+    sessions_today = db.query(FocusSession).filter(FocusSession.user_id == user.id, FocusSession.status == "completed",
+                                                   FocusSession.mode.in_(FOCUS_LIKE)).all()
+    focus_today_minutes = sum(focus_secs_of(s) for s in sessions_today if s.ended_at and s.ended_at.date() == today) // 60
+    pending_hc = [t for t in tasks if t.status in ("backlog", "todo", "in_progress") and (t.priority or "") in ("High", "Critical")]
+    pending_hc.sort(key=lambda t: (t.deadline is None, t.deadline or datetime.min, t.created_at or datetime.min, t.id))
+    if focus_today_minutes < 25 and len(pending_hc) >= 1:
+        bt = pending_hc[0]
+        add("focus_suggestion", "Time for a focus session",
+            "Less than 25 minutes focused today — start with your high-priority task.",
+            "info", _coach_action("Start focus", "start_focus", task_id=bt.id))
+
+    # 5 trend (this 7d vs prior 7d by completed_at)
+    wow_this, wow_last = week_over_week_counts(tasks, today)
+    if wow_this + wow_last > 0 and not (wow_this > 0 and wow_last == 0):
+        if wow_this < wow_last:
+            add("trend", "Completions are dipping",
+                f"{wow_this} tasks completed in the last 7 days vs {wow_last} before.",
+                "warning", _coach_action(None, "none"))
+        elif wow_this >= wow_last and wow_this > 0 and wow_last > 0:
+            add("trend", "You're trending up",
+                f"{wow_this} tasks completed in the last 7 days vs {wow_last} before.",
+                "good", _coach_action(None, "none"))
+
+    # 6 best_hour (last30d focus >= 120 min)
+    bh, bh_total = best_hour_calc(db, user.id, now)
+    if bh is not None and bh_total >= 120:
+        add("best_hour", f"Best focus hour: {bh['hour']:02d}:00",
+            f"You focused most around {bh['hour']:02d}:00 in the last 30 days ({bh['minutes']} min).",
+            "info", _coach_action("Open tasks", "open_tasks"))
+
+    # 7 estimate_accuracy
+    _pct, avg_ratio, est_n = estimate_accuracy_calc(tasks)
+    if est_n >= 3 and avg_ratio is not None:
+        if avg_ratio > 1.5:
+            add("estimate_accuracy", "You tend to under-estimate",
+                f"Your tasks take about {avg_ratio:.1f}x the estimated time.",
+                "warning", _coach_action("Open tasks", "open_tasks"))
+        elif 0.8 <= avg_ratio <= 1.2:
+            add("estimate_accuracy", "Estimates are accurate",
+                f"Your actual time is about {avg_ratio:.1f}x your estimates.",
+                "good", _coach_action("Open tasks", "open_tasks"))
+
+    insights = insights[:5]
+
+    summary = None
+    generated_by = "rules"
+    api_key = os.environ.get("LIFEOS_AI_API_KEY")
+    if api_key:
+        try:
+            import httpx
+            base = (os.environ.get("LIFEOS_AI_BASE_URL") or "https://api.openai.com/v1").rstrip("/")
+            model = os.environ.get("LIFEOS_AI_MODEL") or "gpt-4o-mini"
+            payload = {
+                "streak_days": streak,
+                "completed_today": today_done,
+                "overdue_count": len(overdue),
+                "claimable_count": breakdown["count"],
+                "focus_minutes_today": focus_today_minutes,
+                "week_over_week": {"this_completed": wow_this, "last_completed": wow_last},
+                "best_hour": bh,
+                "estimate_accuracy_ratio": round(avg_ratio, 2) if avg_ratio is not None else None,
+                "next_task_reason": nt.get("reason"),
+                "insights": [i["title"] for i in insights],
+            }
+            resp = httpx.post(
+                f"{base}/chat/completions",
+                headers={"Authorization": f"Bearer {api_key}", "Content-Type": "application/json"},
+                json={"model": model,
+                      "messages": [
+                          {"role": "system", "content": "You are a concise productivity coach. Reply with ONE short, friendly English sentence summarizing the user's day and suggesting the single best next action. No lists, no markdown."},
+                          {"role": "user", "content": "User stats (JSON): " + json.dumps(payload)},
+                      ],
+                      "temperature": 0.3},
+                timeout=5.0)
+            resp.raise_for_status()
+            text = ((resp.json() or {}).get("choices") or [{}])[0].get("message", {}).get("content") or ""
+            text = str(text).strip()
+            if text:
+                summary = text
+                generated_by = "llm"
+        except Exception:
+            summary = None
+            generated_by = "rules"
+
+    return {"insights": insights, "summary": summary, "generated_by": generated_by,
+            "next_task": ser_next_task(db, nt)}
 
 # export
 @app.get("/export")

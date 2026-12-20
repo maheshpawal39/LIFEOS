@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useMemo, useState } from 'react';
-import { Plus, Search, Trash2, Check, LayoutGrid, List } from 'lucide-react';
+import { Plus, Search, Trash2, Check, LayoutGrid, List, Play, Pencil } from 'lucide-react';
 import { api } from '../api';
 import type { Task, TaskStatus } from '../types';
 import { Btn, Card, Empty, Modal, PriorityBadge, Spinner, StatusBadge, inputCls, inputStyle } from '../components/ui';
@@ -26,7 +26,7 @@ function toPayload(d: TaskFormData): Record<string, unknown> {
   };
 }
 
-export function TasksPage({ notify, bumpRefresh }: { notify: Notify; bumpRefresh: () => void }) {
+export function TasksPage({ notify, bumpRefresh, goto }: { notify: Notify; bumpRefresh: () => void; goto?: (view: string) => void }) {
   const [tasks, setTasks] = useState<Task[]>([]);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState('');
@@ -51,6 +51,13 @@ export function TasksPage({ notify, bumpRefresh }: { notify: Notify; bumpRefresh
   }, []);
 
   useEffect(() => { void load(); }, [load]);
+
+  // Global quick-add "More options" bridge (lifeos:new-task + lifeos:draft-title).
+  useEffect(() => {
+    const h = () => setCreateOpen(true);
+    window.addEventListener('lifeos:new-task', h);
+    return () => window.removeEventListener('lifeos:new-task', h);
+  }, []);
 
   const visible = useMemo(() => tasks.filter((t) => {
     if (statusFilter !== 'all' && t.status !== statusFilter) return false;
@@ -108,6 +115,14 @@ export function TasksPage({ notify, bumpRefresh }: { notify: Notify; bumpRefresh
     } catch (e) { notify(e instanceof Error ? e.message : 'Complete failed', 'error'); }
   }
 
+  async function startFocusTask(task: Task) {
+    try {
+      await api.createFocus({ mode: 'focus', duration_seconds: 1500, task_id: task.id });
+      notify(`Focus started — “${task.title}” (25 min)`);
+      goto?.('focus');
+    } catch (e) { notify(e instanceof Error ? e.message : 'Could not start focus', 'error'); }
+  }
+
   async function doDelete() {
     if (!confirmDelete) return;
     setBusy(true);
@@ -151,12 +166,20 @@ export function TasksPage({ notify, bumpRefresh }: { notify: Notify; bumpRefresh
           {subs.length > 0 && <span>{subsDone}/{subs.length} subtasks</span>}
         </div>
         <div className="mt-2.5 flex items-center gap-1.5" onClick={(e) => e.stopPropagation()}>
-          {t.status !== 'completed' && (
-            <button onClick={() => completeTask(t)} aria-label="Complete task"
+          {t.status !== 'completed' && t.status !== 'cancelled' && (
+            <button onClick={() => completeTask(t)} aria-label="Complete task" title="Complete task"
               className="inline-flex items-center gap-1 rounded-lg px-2 py-1 text-[11px] font-bold text-white transition hover:opacity-90"
-              style={{ background: 'var(--success)' }}><Check size={12} /> Done</button>
+              style={{ background: 'var(--success)' }}><Check size={12} /> Complete</button>
           )}
-          <button onClick={() => setConfirmDelete(t)} aria-label="Delete task"
+          {t.status !== 'completed' && t.status !== 'cancelled' && (
+            <button onClick={() => void startFocusTask(t)} aria-label="Start focus" title="Start focus (25 min)"
+              className="inline-flex items-center gap-1 rounded-lg px-2 py-1 text-[11px] font-bold transition hover:opacity-80"
+              style={{ color: 'var(--accent)', background: 'var(--accent-soft)' }}><Play size={12} /> Focus</button>
+          )}
+          <button onClick={() => setEditing(t)} aria-label="Edit task" title="Edit task"
+            className="inline-flex items-center gap-1 rounded-lg px-2 py-1 text-[11px] font-bold transition hover:opacity-80"
+            style={{ color: 'var(--text-muted)', background: 'color-mix(in srgb, var(--text-muted) 10%, transparent)' }}><Pencil size={12} /> Edit</button>
+          <button onClick={() => setConfirmDelete(t)} aria-label="Delete task" title="Delete task"
             className="inline-flex items-center gap-1 rounded-lg px-2 py-1 text-[11px] font-bold transition hover:opacity-80"
             style={{ color: 'var(--danger)', background: 'color-mix(in srgb, var(--danger) 10%, transparent)' }}><Trash2 size={12} /> Delete</button>
         </div>

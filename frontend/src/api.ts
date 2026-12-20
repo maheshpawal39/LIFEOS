@@ -2,7 +2,7 @@ import type {
   AuthResponse, Task, FocusSession, Dashboard, Analytics, Goal, Habit, Rule,
   Consequence, NotificationItem, User, AwardResponse, ChallengesResponse,
   Achievement, MissionsResponse, Records, StreakFreeze, StreakFreezesResponse,
-  RewardsResponse,
+  RewardsResponse, NotificationSettings, CoachInsightsResponse,
 } from './types';
 
 export const LEVELUP_EVENT = 'lifeos-levelup';
@@ -137,4 +137,10 @@ export const api = {
   applyStreakFreeze: (date: string) => post<StreakFreeze | { available?: number; freezes?: StreakFreeze[] }>('/gamification/streak-freezes/apply', { date }),
   getRewards: () => get<RewardsResponse>('/gamification/rewards'),
   claimReward: (key: string) => post<{ key?: string; owned?: boolean; unlocked?: boolean; already_claimed?: boolean; awarded_xp?: number; total_xp?: number; level?: number; leveled_up?: boolean }>(`/gamification/rewards/${encodeURIComponent(key)}/claim`),
+
+  // --- Phase 6+7: notification settings, evaluate, coach ---
+  getNotificationSettings: () => get<NotificationSettings>('/settings/notifications'),
+  putNotificationSettings: (body: Partial<NotificationSettings>) => put<NotificationSettings>('/settings/notifications', body),
+  evaluateNotifications: () => post<{ created: number; notifications: NotificationItem[] }>('/notifications/evaluate'),
+  getCoachInsights: () => get<CoachInsightsResponse>('/coach/insights'),
 };

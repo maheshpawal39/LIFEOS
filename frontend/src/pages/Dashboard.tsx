@@ -1,7 +1,8 @@
 import { useCallback, useEffect, useState, type FormEvent } from 'react';
-import { Flame, Zap, Target, Clock3, Plus, Play, CalendarClock, AlertTriangle, CheckCircle2, Snowflake, Swords, Lock, Check } from 'lucide-react';
+import { Flame, Zap, Target, Clock3, Plus, Play, CalendarClock, AlertTriangle, CheckCircle2, Snowflake, Swords, Lock, Check, Sparkles, Trophy } from 'lucide-react';
 import { api } from '../api';
-import type { Challenge, Dashboard as DashData, Task } from '../types';
+import type { Challenge, CoachInsightsResponse, Dashboard as DashData, Task } from '../types';
+import { CoachCard } from '../components/CoachCard';
 import { Btn, Card, Empty, Spinner, PriorityBadge, inputCls, inputStyle } from '../components/ui';
 import { ProgressRing, WeeklyBars } from '../components/charts';
 import { FocusTimer } from '../components/FocusTimer';
@@ -34,6 +35,8 @@ export function DashboardPage({
   const [freezeCount, setFreezeCount] = useState<number | null>(null);
   const [quickTitle, setQuickTitle] = useState('');
   const [quickBusy, setQuickBusy] = useState(false);
+  const [coach, setCoach] = useState<CoachInsightsResponse | null>(null);
+  const [nextBusy, setNextBusy] = useState(false);
 
   const load = useCallback(async () => {
     setError('');
@@ -45,9 +48,10 @@ export function DashboardPage({
       setError(e instanceof Error ? e.message : 'Failed to load dashboard');
     } finally { setLoading(false); }
     // Gamification v2 extras are best-effort: a 404 there must not break the dashboard.
-    const [cr, fr] = await Promise.allSettled([api.getChallenges(), api.getStreakFreezes()]);
+    const [cr, fr, co] = await Promise.allSettled([api.getChallenges(), api.getStreakFreezes(), api.getCoachInsights()]);
     setChallenges(cr.status === 'fulfilled' ? (cr.value?.challenges ?? null) : null);
     setFreezeCount(fr.status === 'fulfilled' && typeof fr.value?.available === 'number' ? fr.value.available : null);
+    setCoach(co.status === 'fulfilled' ? co.value : null);
   }, []);
 
   useEffect(() => { void load(); }, [load, refreshSignal]);
@@ -64,6 +68,17 @@ export function DashboardPage({
     } catch (e) {
       notify(e instanceof Error ? e.message : 'Could not complete task', 'error');
     }
+  }
+
+  async function startFocus(task: Task) {
+    setNextBusy(true);
+    try {
+      await api.createFocus({ mode: 'focus', duration_seconds: 1500, task_id: task.id });
+      notify(`Focus started — “${task.title}” (25 min)`);
+      onNavigate('focus');
+    } catch (e) {
+      notify(e instanceof Error ? e.message : 'Could not start focus', 'error');
+    } finally { setNextBusy(false); }
   }
 
   async function claimChallenge(ch: Challenge) {
@@ -137,6 +152,57 @@ export function DashboardPage({
           </button>
         )}
       </div>
+
+      {data.streak_at_risk && data.next_task?.task && (
+        <div className="flex flex-wrap items-center gap-3 rounded-2xl border px-4 py-3"
+          style={{ background: 'color-mix(in srgb, var(--warning) 14%, transparent)', borderColor: 'color-mix(in srgb, var(--warning) 45%, transparent)' }}>
+          <Flame size={20} style={{ color: 'var(--warning)' }} />
+          <p className="flex-1 text-sm font-semibold">Streak at risk — complete one task today to keep your streak</p>
+          <Btn onClick={() => void toggleComplete(data.next_task!.task!)} disabled={nextBusy}>Complete next task</Btn>
+        </div>
+      )}
+
+      {(data.claimable_count ?? 0) > 0 && (
+        <button onClick={() => onNavigate('achievements')}
+          className="claim-ready flex w-full flex-wrap items-center gap-3 rounded-2xl px-4 py-3 text-left text-white transition hover:opacity-95"
+          style={{ background: 'linear-gradient(135deg, var(--accent), var(--accent-2))' }}>
+          <Trophy size={20} />
+          <span className="flex-1 text-sm font-bold">{data.claimable_count} reward{data.claimable_count === 1 ? '' : 's'} ready to claim</span>
+          <span className="text-xs font-extrabold">Claim →</span>
+        </button>
+      )}
+
+      {data.next_task && (
+        data.next_task.task ? (
+          <Card>
+            <div className="flex flex-wrap items-start gap-3">
+              <div className="min-w-[180px] flex-1">
+                <p className="flex flex-wrap items-center gap-2 text-[11px] font-bold uppercase tracking-wide" style={{ color: 'var(--text-muted)' }}>
+                  <Sparkles size={13} style={{ color: 'var(--accent)' }} /> Next best task
+                  <span className="rounded-full px-2 py-0.5 text-[10px] font-extrabold" style={{ background: 'var(--accent-soft)', color: 'var(--accent)' }}>{data.next_task.reason}</span>
+                  <PriorityBadge p={data.next_task.task.priority} />
+                </p>
+                <p className="mt-1.5 text-lg font-extrabold leading-snug">{data.next_task.task.title}</p>
+                <p className="text-xs" style={{ color: 'var(--text-muted)' }}>
+                  {data.next_task.task.deadline ? `Due ${new Date(data.next_task.task.deadline).toLocaleString(undefined, { month: 'short', day: 'numeric', hour: 'numeric', minute: '2-digit' })}` : 'No deadline'}
+                </p>
+              </div>
+              <div className="flex gap-2">
+                <Btn onClick={() => void startFocus(data.next_task!.task!)} disabled={nextBusy}><Play size={15} /> Focus</Btn>
+                <Btn variant="soft" onClick={() => void toggleComplete(data.next_task!.task!)} disabled={nextBusy}>✓ Complete</Btn>
+              </div>
+            </div>
+          </Card>
+        ) : (
+          <Card className="!py-3">
+            <p className="text-sm font-semibold" style={{ color: 'var(--text-muted)' }}>All clear — no pending tasks 🎉</p>
+          </Card>
+        )
+      )}
+
+      {coach && coach.insights.length > 0 && (
+        <CoachCard insights={coach.insights} summary={coach.summary} max={2} notify={notify} goto={(v) => onNavigate(v as Page)} bumpRefresh={bumpRefresh} />
+      )}
 
       <div className="grid gap-5 lg:grid-cols-3">
         <Card className="lg:col-span-1">

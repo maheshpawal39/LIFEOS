@@ -25,7 +25,14 @@ export function TaskFormModal({
   onSubmit: (data: TaskFormData) => Promise<void>;
   busy?: boolean;
 }) {
-  const [title, setTitle] = useState(initial?.title ?? '');
+  const [title, setTitle] = useState(() => {
+    if (initial?.title) return initial.title;
+    try {
+      const draft = localStorage.getItem('lifeos:draft-title') ?? '';
+      if (draft) localStorage.removeItem('lifeos:draft-title');
+      return draft;
+    } catch { return ''; }
+  });
   const [description, setDescription] = useState(initial?.description ?? '');
   const [priority, setPriority] = useState<Priority>(initial?.priority ?? 'Medium');
   const [status, setStatus] = useState<TaskStatus>(initial?.status ?? 'todo');

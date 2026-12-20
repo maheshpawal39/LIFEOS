@@ -168,3 +168,16 @@ class Notification(Base):
     task_id = Column(Integer, nullable=True)
     read_at = Column(DateTime, nullable=True)
     created_at = Column(DateTime, default=utcnow)
+    dedupe_key = Column(Text, nullable=True, index=True)
+
+
+class UserSettings(Base):
+    __tablename__ = "user_settings"
+    user_id = Column(Integer, ForeignKey("users.id"), primary_key=True, unique=True, index=True, nullable=False)
+    quiet_start = Column(String, default="23:00")
+    quiet_end = Column(String, default="07:00")
+    notify_deadline_reminders = Column(Boolean, default=True)
+    notify_challenge_ready = Column(Boolean, default=True)
+    notify_streak_risk = Column(Boolean, default=True)
+    notify_mission_ready = Column(Boolean, default=True)
+    last_seen_level = Column(Integer, default=1)

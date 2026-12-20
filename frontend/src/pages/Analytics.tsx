@@ -1,12 +1,17 @@
 import { useCallback, useEffect, useState } from 'react';
-import { BarChart3, Clock3, CheckCircle2, AlertTriangle, Flame } from 'lucide-react';
+import { BarChart3, Clock3, CheckCircle2, AlertTriangle, Flame, TrendingUp, TrendingDown, Hourglass, Crosshair } from 'lucide-react';
 import { api } from '../api';
-import type { Analytics as AnalyticsData } from '../types';
+import type { Analytics as AnalyticsData, CoachInsightsResponse } from '../types';
 import { Card, Empty, Spinner } from '../components/ui';
 import { Donut, HeatmapGrid, WeeklyBars } from '../components/charts';
+import { CoachCard } from '../components/CoachCard';
 
-export function AnalyticsPage() {
+type Notify = (msg: string, kind?: 'success' | 'error') => void;
+
+export function AnalyticsPage({ notify, goto, bumpRefresh }: { notify?: Notify; goto?: (view: string) => void; bumpRefresh?: () => void } = {}) {
+  const noopNotify: Notify = () => { /* no toast host */ };
   const [data, setData] = useState<AnalyticsData | null>(null);
+  const [coach, setCoach] = useState<CoachInsightsResponse | null>(null);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState('');
 
@@ -16,6 +21,12 @@ export function AnalyticsPage() {
     finally { setLoading(false); }
   }, []);
   useEffect(() => { void load(); }, [load]);
+
+  useEffect(() => {
+    let cancelled = false;
+    api.getCoachInsights().then((c) => { if (!cancelled) setCoach(c); }).catch(() => { if (!cancelled) setCoach(null); });
+    return () => { cancelled = true; };
+  }, []);
 
   if (loading) return <Spinner label="Loading analytics…" />;
   if (error || !data) {
@@ -37,6 +48,54 @@ export function AnalyticsPage() {
   return (
     <div className="space-y-5 fade-up">
       <h2 className="text-2xl font-extrabold tracking-tight">Analytics</h2>
+
+      <div className="grid gap-4 sm:grid-cols-3">
+        <Card className="!p-4">
+          <div className="flex items-center gap-1.5 text-[11px] font-bold uppercase tracking-wide" style={{ color: 'var(--text-muted)' }}>
+            {data.week_over_week?.delta_pct != null && data.week_over_week.delta_pct < 0
+              ? <TrendingDown size={15} style={{ color: 'var(--danger)' }} />
+              : <TrendingUp size={15} style={{ color: 'var(--success)' }} />} Week over week
+          </div>
+          {data.week_over_week ? (
+            <>
+              <div className="mt-1.5 text-2xl font-extrabold">
+                {data.week_over_week.delta_pct == null ? '—' : (
+                  <span style={{ color: data.week_over_week.delta_pct < 0 ? 'var(--danger)' : 'var(--success)' }}>
+                    {data.week_over_week.delta_pct > 0 ? '▲' : data.week_over_week.delta_pct < 0 ? '▼' : '■'} {Math.abs(data.week_over_week.delta_pct)}%
+                  </span>
+                )}
+              </div>
+              <p className="text-xs" style={{ color: 'var(--text-muted)' }}>This week {data.week_over_week.this_completed} vs last week {data.week_over_week.last_completed}</p>
+            </>
+          ) : <div className="mt-1.5 text-2xl font-extrabold" style={{ color: 'var(--text-muted)' }}>—</div>}
+        </Card>
+        <Card className="!p-4">
+          <div className="flex items-center gap-1.5 text-[11px] font-bold uppercase tracking-wide" style={{ color: 'var(--text-muted)' }}>
+            <Hourglass size={15} style={{ color: 'var(--accent)' }} /> Best hour
+          </div>
+          {data.best_hour ? (
+            <>
+              <div className="mt-1.5 text-2xl font-extrabold">{String(data.best_hour.hour).padStart(2, '0')}:00</div>
+              <p className="text-xs" style={{ color: 'var(--text-muted)' }}>{data.best_hour.minutes} focus minutes in last 30 days</p>
+            </>
+          ) : <div className="mt-1.5 text-2xl font-extrabold" style={{ color: 'var(--text-muted)' }}>—</div>}
+        </Card>
+        <Card className="!p-4">
+          <div className="flex items-center gap-1.5 text-[11px] font-bold uppercase tracking-wide" style={{ color: 'var(--text-muted)' }}>
+            <Crosshair size={15} style={{ color: 'var(--accent)' }} /> Estimate accuracy
+          </div>
+          {data.estimate_accuracy_pct != null ? (
+            <>
+              <div className="mt-1.5 text-2xl font-extrabold">{data.estimate_accuracy_pct}%</div>
+              <p className="text-xs" style={{ color: 'var(--text-muted)' }}>Actual vs estimated time on completed tasks</p>
+            </>
+          ) : <div className="mt-1.5 text-2xl font-extrabold" style={{ color: 'var(--text-muted)' }}>—</div>}
+        </Card>
+      </div>
+
+      {coach && coach.insights.length > 0 && (
+        <CoachCard insights={coach.insights} summary={coach.summary} max={3} notify={notify ?? noopNotify} goto={goto ?? (() => { /* no nav host */ })} bumpRefresh={bumpRefresh} />
+      )}
 
       <div className="grid grid-cols-2 gap-4 lg:grid-cols-4">
         {statCards.map((s) => (

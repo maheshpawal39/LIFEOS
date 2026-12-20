@@ -24,6 +24,7 @@ export interface AwardResponse {
   already_claimed?: boolean;
 }
 export interface AuthResponse { access_token: string; token_type: string; user: User; }
+export interface NextTaskInfo { task: Task | null; reason: string; }
 export interface Dashboard {
   date: string; total_xp: number; level: number; xp_to_next_level: number; level_progress: number;
   streak_days: number; productivity_score: number;
@@ -32,6 +33,9 @@ export interface Dashboard {
   upcoming_deadlines: Task[]; overdue: Task[]; notifications_unread: number;
   weekly: { date: string; completed: number; planned: number; focus_minutes: number }[];
   achievements: Achievement[];
+  claimable_count?: number;
+  streak_at_risk?: boolean;
+  next_task?: NextTaskInfo | null;
 }
 export interface Achievement {
   key: string; name: string; description: string; unlocked: boolean;
@@ -69,6 +73,32 @@ export interface Analytics {
   focus_by_hour: Record<string, number>;
   heatmap: { date: string; count: number }[];
   totals: { tasks_completed: number; focus_minutes: number; missed_deadlines: number; completion_rate: number };
+  week_over_week?: { this_completed: number; last_completed: number; delta_pct: number | null } | null;
+  best_hour?: { hour: number; minutes: number } | null;
+  estimate_accuracy_pct?: number | null;
+  completed_today?: number | null;
+}
+export interface NotificationSettings {
+  quiet_start: string; quiet_end: string;
+  notify_deadline_reminders: boolean; notify_challenge_ready: boolean;
+  notify_streak_risk: boolean; notify_mission_ready: boolean;
+  last_seen_level?: number;
+}
+export interface CoachAction {
+  label: string; kind: string;
+  task_id?: number | null; challenge_key?: string | null;
+  mission_key?: string | null; achievement_key?: string | null;
+}
+export interface CoachInsight {
+  id?: string; kind: string; title: string; detail?: string;
+  severity: 'warning' | 'good' | 'info' | string;
+  action?: CoachAction | null;
+}
+export interface CoachInsightsResponse {
+  insights: CoachInsight[];
+  summary: string | null;
+  generated_by: string;
+  next_task?: NextTaskInfo | null;
 }
 export interface Goal { id: number; title: string; kind: string; target: number; unit: string; progress: number; }
 export interface Habit { id: number; title: string; frequency: string; done_today?: boolean; current_streak?: number; }

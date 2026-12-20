@@ -57,9 +57,9 @@ Blocked by: None (spec frozen)
 - Verification: `npm run build` green (dev :5173 HMR live hai — dusra dev server nahi)
 
 ## Checkpoint 3: Phase 6+7 integration
-- [ ] Backend tests pass (28 old + new)
-- [ ] Frontend build passes
-- [ ] E2E smoke temp DB: settings PUT persists → evaluate creates challenge_ready once (2nd=0) → quiet hours suppress → coach insight + next_task sahi → analytics new fields → dashboard claimable_count/streak_at_risk
+- [x] Backend tests pass (28 old + 14 new = 42, chief re-run)
+- [x] Frontend build passes (chief re-run green)
+- [x] E2E smoke temp DB: 12/12 — settings defaults/PUT persist/invalid-400, pref-OFF suppress, challenge_ready exactly once (2nd evaluate 0), quiet-window suppress, coach overdue+claimable kinds, next_task=Overdue, analytics new fields, dashboard claimable/streak_at_risk/next_task. (Note: first smoke run 11/12 was a SCRIPT bug — UTC 05:xx falls in default quiet 23:00–07:00 UTC, backend correctly suppressed; fixed script proved prefs/quiet both work.) Live :8000 restarted new code (routes 401 confirmed), DB migration ran on existing lifeos.db
 
 ### Task 8: Final review + fix pass (Phase 7)
 Blocked by: Task 6, Task 7, Checkpoint 3

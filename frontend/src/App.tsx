@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import {
   LayoutDashboard, ListTodo, CalendarDays, Timer, Target, ShieldCheck, BarChart3,
-  Trophy, Settings as SettingsIcon, Bell, Sun, Rocket, LogOut, Menu, X, Zap, CheckCircle2, AlertTriangle,
+  Trophy, Settings as SettingsIcon, Bell, Sun, Rocket, LogOut, Menu, X, Zap, CheckCircle2, AlertTriangle, Plus,
 } from 'lucide-react';
 import { api, getToken, setToken, LEVELUP_EVENT } from './api';
 import type { User } from './types';
@@ -17,7 +17,8 @@ import { AchievementsPage } from './pages/Achievements';
 import { SettingsPage, type Theme } from './pages/SettingsPage';
 import { TaskFormModal, type TaskFormData } from './components/TaskFormModal';
 import { LevelUpModal, type LevelUpDetail } from './components/LevelUpModal';
-import { Btn, Card, Empty } from './components/ui';
+import { Btn, Card, Empty, Modal } from './components/ui';
+import { QuickAddModal } from './components/QuickAddModal';
 
 type Page = 'dashboard' | 'tasks' | 'calendar' | 'focus' | 'goals' | 'accountability' | 'analytics' | 'achievements' | 'settings';
 
@@ -70,6 +71,9 @@ export default function App() {
   const [levelUp, setLevelUp] = useState<LevelUpDetail | null>(null);
   const [equippedTitle, setEquippedTitle] = useState<string>(() => readLs('lifeos-title'));
   const [equippedFrame, setEquippedFrame] = useState<string>(() => readLs('lifeos-frame'));
+  const [quickOpen, setQuickOpen] = useState(false);
+  const [shortcutsOpen, setShortcutsOpen] = useState(false);
+  const [claimableCount, setClaimableCount] = useState(0);
   const toastId = useRef(0);
 
   const notify = useCallback((msg: string, kind: 'success' | 'error' = 'success') => {
@@ -137,16 +141,35 @@ export default function App() {
   }, []);
   useEffect(() => { void loadUnread(); }, [loadUnread, refreshSignal, page]);
 
-  // Keyboard: "n" = new task (when not typing).
+  // Claimable badge (best-effort lightweight dashboard fetch; 404/old backend = no badge).
+  useEffect(() => {
+    if (!token) { setClaimableCount(0); return; }
+    let cancelled = false;
+    api.dashboard().then((d) => { if (!cancelled && typeof d?.claimable_count === 'number') setClaimableCount(d.claimable_count); })
+      .catch(() => { if (!cancelled) setClaimableCount(0); });
+    return () => { cancelled = true; };
+  }, [token, refreshSignal, page]);
+
+  // Keyboard (Phase 6+7 low-time): Ctrl/Cmd+K toggle quick add; "n" quick add (not typing);
+  // "?" shortcuts help (not typing); Esc handled by modals themselves.
   useEffect(() => {
     const h = (e: KeyboardEvent) => {
+      if ((e.ctrlKey || e.metaKey) && !e.altKey && e.key.toLowerCase() === 'k') {
+        if (!getToken()) return;
+        e.preventDefault();
+        setQuickOpen((o) => !o);
+        return;
+      }
       if (e.metaKey || e.ctrlKey || e.altKey) return;
       const target = e.target as HTMLElement | null;
       const typing = target && (target.tagName === 'INPUT' || target.tagName === 'TEXTAREA' || target.tagName === 'SELECT' || target.isContentEditable);
       if (typing) return;
       if ((e.key === 'n' || e.key === 'N') && getToken()) {
         e.preventDefault();
-        setNewTaskOpen(true);
+        setQuickOpen(true);
+      } else if (e.key === '?' && getToken()) {
+        e.preventDefault();
+        setShortcutsOpen(true);
       }
     };
     window.addEventListener('keydown', h);
@@ -200,7 +223,7 @@ export default function App() {
       {/* Sidebar (desktop) */}
       <aside className="sticky top-0 hidden h-screen w-60 shrink-0 flex-col border-r p-4 lg:flex"
         style={{ background: 'var(--sidebar-bg)', borderColor: 'var(--card-border)', backdropFilter: 'blur(14px)' }}>
-        <SidebarNav page={page} go={(p) => setPage(p)} user={user} equippedTitle={equippedTitle} />
+        <SidebarNav page={page} go={(p) => setPage(p)} user={user} equippedTitle={equippedTitle} claimableCount={claimableCount} />
       </aside>
 
       {/* Mobile drawer */}
@@ -212,7 +235,7 @@ export default function App() {
               <span className="font-extrabold tracking-tight">LIFEOS</span>
               <button onClick={() => setSidebarOpen(false)} aria-label="Close menu"><X size={18} /></button>
             </div>
-            <SidebarNav page={page} go={(p) => { setPage(p); setSidebarOpen(false); }} user={user} equippedTitle={equippedTitle} />
+            <SidebarNav page={page} go={(p) => { setPage(p); setSidebarOpen(false); }} user={user} equippedTitle={equippedTitle} claimableCount={claimableCount} />
           </aside>
         </div>
       )}
@@ -234,6 +257,10 @@ export default function App() {
                 ? { background: 'var(--accent)', color: '#fff' }
                 : { background: 'var(--accent-soft)', color: 'var(--text-muted)' }}>
               {n.icon} {n.label}
+              {n.key === 'achievements' && claimableCount > 0 && (
+                <span className="flex h-4 min-w-4 items-center justify-center rounded-full px-1 text-[10px] font-extrabold text-white"
+                  style={{ background: 'var(--danger)' }}>{claimableCount > 99 ? '99+' : claimableCount}</span>
+              )}
             </button>
           ))}
         </nav>
@@ -264,12 +291,12 @@ export default function App() {
           {page === 'dashboard' && (
             <DashboardPage onNavigate={setPage} onNewTask={() => setNewTaskOpen(true)} notify={notify} refreshSignal={refreshSignal} bumpRefresh={bumpRefresh} />
           )}
-          {page === 'tasks' && <TasksPage notify={notify} bumpRefresh={bumpRefresh} />}
+          {page === 'tasks' && <TasksPage notify={notify} bumpRefresh={bumpRefresh} goto={(p) => setPage(p as Page)} />}
           {page === 'calendar' && <CalendarPage />}
           {page === 'focus' && <FocusPage notify={notify} />}
           {page === 'goals' && <GoalsHabitsPage notify={notify} />}
           {page === 'accountability' && <AccountabilityPage notify={notify} />}
-          {page === 'analytics' && <AnalyticsPage />}
+          {page === 'analytics' && <AnalyticsPage notify={notify} goto={(p) => setPage(p as Page)} bumpRefresh={bumpRefresh} />}
           {page === 'achievements' && <AchievementsPage notify={notify} bumpRefresh={bumpRefresh} />}
           {page === 'settings' && (
             <SettingsPage theme={theme} setTheme={setThemeState} onLogout={logout} notify={notify} />
@@ -277,6 +304,26 @@ export default function App() {
         </main>
       </div>
 
+      {/* Global quick add (authed only; below modal z-50 so it never covers dialogs) */}
+      <button onClick={() => setQuickOpen(true)} aria-label="Quick add task" title="Quick add task (N or Ctrl+K)"
+        className="fixed bottom-5 right-5 z-40 flex h-14 w-14 items-center justify-center rounded-full text-white shadow-xl transition hover:scale-105 active:scale-95"
+        style={{ background: 'linear-gradient(135deg, var(--accent), var(--accent-2))', boxShadow: 'var(--glow)' }}>
+        <Plus size={26} />
+      </button>
+      {quickOpen && (
+        <QuickAddModal
+          onClose={() => setQuickOpen(false)}
+          notify={notify}
+          bumpRefresh={bumpRefresh}
+          onMoreOptions={(title) => {
+            try { if (title) localStorage.setItem('lifeos:draft-title', title); } catch { /* ignore */ }
+            setQuickOpen(false);
+            setPage('tasks');
+            window.setTimeout(() => window.dispatchEvent(new Event('lifeos:new-task')), 60);
+          }}
+        />
+      )}
+      {shortcutsOpen && <ShortcutsModal onClose={() => setShortcutsOpen(false)} />}
       {newTaskOpen && (
         <TaskFormModal onClose={() => setNewTaskOpen(false)} onSubmit={createTaskGlobal} busy={creating} />
       )}
@@ -286,7 +333,34 @@ export default function App() {
   );
 }
 
-function SidebarNav({ page, go, user, equippedTitle }: { page: Page; go: (p: Page) => void; user: User | null; equippedTitle: string }) {
+function ShortcutsModal({ onClose }: { onClose: () => void }) {
+  useEffect(() => {
+    const h = (e: KeyboardEvent) => { if (e.key === 'Escape') onClose(); };
+    window.addEventListener('keydown', h);
+    return () => window.removeEventListener('keydown', h);
+  }, [onClose]);
+  const rows: [string, string][] = [
+    ['N', 'Quick add task'],
+    ['Ctrl / Cmd + K', 'Toggle quick add'],
+    ['Esc', 'Close dialog'],
+    ['?', 'Show these shortcuts'],
+  ];
+  return (
+    <Modal title="Keyboard shortcuts" onClose={onClose}>
+      <ul className="space-y-2.5">
+        {rows.map(([k, desc]) => (
+          <li key={k} className="flex items-center justify-between gap-3 text-sm">
+            <span style={{ color: 'var(--text-muted)' }}>{desc}</span>
+            <kbd className="rounded-md px-2 py-1 text-xs font-extrabold" style={{ background: 'var(--accent-soft)', color: 'var(--accent)', border: '1px solid var(--card-border)' }}>{k}</kbd>
+          </li>
+        ))}
+      </ul>
+      <div className="mt-4 flex justify-end"><Btn onClick={onClose}>Done</Btn></div>
+    </Modal>
+  );
+}
+
+function SidebarNav({ page, go, user, equippedTitle, claimableCount = 0 }: { page: Page; go: (p: Page) => void; user: User | null; equippedTitle: string; claimableCount?: number }) {
   return (
     <div className="flex h-full flex-col">
       <div className="flex items-center gap-2 px-1 pb-5">
@@ -303,7 +377,11 @@ function SidebarNav({ page, go, user, equippedTitle }: { page: Page; go: (p: Pag
               style={active
                 ? { background: 'var(--nav-active-bg)', color: 'var(--nav-active-text)' }
                 : { color: 'var(--text-muted)' }}>
-              {n.icon} {n.label}
+              {n.icon} <span className="flex-1 text-left">{n.label}</span>
+              {n.key === 'achievements' && claimableCount > 0 && (
+                <span className="flex h-5 min-w-5 items-center justify-center rounded-full px-1 text-[10px] font-extrabold text-white"
+                  style={{ background: 'var(--danger)' }}>{claimableCount > 99 ? '99+' : claimableCount}</span>
+              )}
             </button>
           );
         })}
