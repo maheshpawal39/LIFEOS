@@ -1,4 +1,5 @@
 import React from 'react';
+import { createPortal } from 'react-dom';
 
 export function Card({ children, className = '' }: { children: React.ReactNode; className?: string }) {
   return <div className={`glass-card p-5 ${className}`}>{children}</div>;
@@ -88,10 +89,13 @@ export function Empty({ text }: { text: string }) {
 export function Modal({ title, onClose, children, wide }: {
   title: string; onClose: () => void; children: React.ReactNode; wide?: boolean;
 }) {
-  return (
-    <div className="fixed inset-0 z-50 flex items-start sm:items-center justify-center p-3 overflow-y-auto"
+  // Portal to <body>: page ancestors use `fade-up` animations whose final
+  // transform traps `fixed` positioning (modal clipped under the topbar).
+  // Outer scrolls naturally so tall forms keep their top reachable.
+  return createPortal(
+    <div className="fixed inset-0 z-50 overflow-y-auto p-3 sm:p-4"
       style={{ background: 'rgba(2,6,23,0.55)', backdropFilter: 'blur(4px)' }} onClick={onClose}>
-      <div className={`glass-card fade-up w-full ${wide ? 'max-w-2xl' : 'max-w-md'} my-8 p-5 sm:p-6`} onClick={(e) => e.stopPropagation()}>
+      <div className={`glass-card fade-up mx-auto w-full ${wide ? 'max-w-2xl' : 'max-w-md'} my-4 sm:my-8 p-5 sm:p-6`} onClick={(e) => e.stopPropagation()}>
         <div className="mb-4 flex items-center justify-between">
           <h3 className="text-base font-bold">{title}</h3>
           <button onClick={onClose} aria-label="Close"
@@ -99,6 +103,7 @@ export function Modal({ title, onClose, children, wide }: {
         </div>
         {children}
       </div>
-    </div>
+    </div>,
+    document.body,
   );
 }

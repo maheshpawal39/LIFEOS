@@ -1,3 +1,4 @@
+import { createPortal } from 'react-dom';
 import { Sparkles, Trophy, Zap } from 'lucide-react';
 import { ProgressRing } from './charts';
 import { Btn } from './ui';
@@ -17,8 +18,9 @@ export interface LevelUpDetail {
  */
 export function LevelUpModal({ detail, onClose }: { detail: LevelUpDetail; onClose: () => void }) {
   const level = detail.level ?? 1;
-  return (
-    <div className="fixed inset-0 z-[70] flex items-center justify-center p-4"
+  // Portal to <body> so ancestor transforms (page fade-up) can't trap `fixed`.
+  return createPortal(
+    <div className="fixed inset-0 z-[70] flex items-center justify-center p-4 overflow-y-auto"
       style={{ background: 'rgba(2,6,23,0.6)', backdropFilter: 'blur(6px)' }} onClick={onClose}
       role="dialog" aria-modal="true" aria-label={`Level ${level} reached`}>
       <div className="glass-card levelup-pop relative w-full max-w-sm overflow-hidden p-6 text-center shadow-2xl sm:p-8"
@@ -55,6 +57,7 @@ export function LevelUpModal({ detail, onClose }: { detail: LevelUpDetail; onClo
           <Btn onClick={onClose} className="w-full justify-center !py-2.5 text-base">Awesome</Btn>
         </div>
       </div>
-    </div>
+    </div>,
+    document.body,
   );
 }
