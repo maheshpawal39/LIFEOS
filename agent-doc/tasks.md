@@ -43,5 +43,28 @@ Blocked by: None (spec frozen)
 Blocked by: Task 3, Task 4, Checkpoint 2
 - Verification: full tests + build again
 
+## Phase 6+7 — Low-Time UX + Notifications + Coach (spec: agent-doc/specs/phase6-7-lowtime-coach.md)
+**Principle (always remember): user won't spend much time — status in <5s, add <5s/2 actions, complete 1 click, claim 1 click, core loop ≤3 clicks.**
+
+### Task 6: Backend Phase 6+7 — `backend/`
+Blocked by: None (spec frozen; dashboard backward-compatible +fields; existing 28 tests stay green)
+- user_settings table + GET/PUT /settings/notifications (quiet hours), notifications.dedupe_key startup migration, POST /notifications/evaluate (challenge_ready/mission_ready/streak_risk/deadline_soon/level_up, prefs+quiet respected, idempotent), dashboard +claimable_count/streak_at_risk/next_task, GET /coach/insights (rules + optional LLM via env LIFEOS_AI_* w/ fallback), analytics +week_over_week/best_hour/estimate_accuracy_pct/completed_today
+- Verification: pytest all green incl. new test_phase67.py; boot check port 8012 temp DB (live :8000 chal raha hai — disturb mat karna)
+
+### Task 7: Frontend low-time UX — `frontend/`
+Blocked by: None (spec frozen)
+- Settings notification prefs wired to backend; Dashboard: Next Best Task card (1-click Focus/Complete), streak-at-risk banner, claimable chip + sidebar badge, Coach card (top-2 insights w/ action buttons); Global Quick Add (floating +, Ctrl/Cmd+K, N anywhere, ? shortcuts modal); Tasks card quick actions (Complete/Focus/Edit/Delete); Analytics insight strip + coach list; shared CoachCard component
+- Verification: `npm run build` green (dev :5173 HMR live hai — dusra dev server nahi)
+
+## Checkpoint 3: Phase 6+7 integration
+- [ ] Backend tests pass (28 old + new)
+- [ ] Frontend build passes
+- [ ] E2E smoke temp DB: settings PUT persists → evaluate creates challenge_ready once (2nd=0) → quiet hours suppress → coach insight + next_task sahi → analytics new fields → dashboard claimable_count/streak_at_risk
+
+### Task 8: Final review + fix pass (Phase 7)
+Blocked by: Task 6, Task 7, Checkpoint 3
+- Verification: full tests + build again
+- NOTE Phase 8 deployment (GitHub/Vercel): Mahesh ke explicit kehne par hi hoga — abhi nahi, code local safe. Tests-hardening is task me included.
+
 ## Out of scope (later phases)
 AI coach, teams/multi-user orgs, mobile app, Postgres migration scripts, WebSocket realtime (polling/refetch is fine for MVP), email reminders.

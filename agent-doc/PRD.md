@@ -13,6 +13,14 @@ Not a plain To-Do list. A Gamified Productivity & Personal Accountability Platfo
 ## MVP pages
 `/dashboard` (first screen) · Tasks (kanban + list, subtasks, priorities, deadlines, recurring text field) · Calendar (month view, deadline dots) · Focus (big timer, modes 25/5/50/10/custom) · Goals & Habits · Accountability (rules + consequence log) · Analytics (weekly bars, focus, category donut, heatmap, most-productive-hour) · Achievements (XP, level, badges) · Settings (theme, accent, export data)
 
+## GOVERNING PRINCIPLE — Low-Time User (Mahesh, 20-12, ALWAYS)
+The user will NOT spend much time in this app. Design every feature for a user who opens it for seconds:
+- Status understood in <5s on the first screen (score, streak, next task, claimable rewards).
+- Add task <5s / max 2 actions (global Quick Add: floating +, `Ctrl/Cmd+K`, `N`).
+- Complete in 1 click anywhere. Claim reward in 1 click. No core loop >3 clicks — deeper detail is optional, never the required path.
+- Coach suggests one-tap actions (Start Focus / Complete / Claim), not homework essays.
+- Notifications respect quiet hours + user prefs; never spam. (Spec: `agent-doc/specs/phase6-7-lowtime-coach.md`.)
+
 ## Non-negotiables
 - Timer math from **timestamps** (server `started_at`/`ends_at`, pause accumulates), never interval counting. Sessions survive refresh.
 - XP: every award/deduction = row in `xp_transactions` with **unique idempotency key** per (user, reason, entity). Completing a task twice never double-awards.
