@@ -1,8 +1,5 @@
 fastapi
-uvicorn
 sqlalchemy
 pydantic
 PyJWT
-pytest
 httpx
-python-dotenv

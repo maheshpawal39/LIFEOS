@@ -8,3 +8,6 @@ lifeos.db
 .env
 .DS_Store
 .vercel/
+
+.vercel
+.env*
