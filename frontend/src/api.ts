@@ -1,7 +1,36 @@
 import type {
   AuthResponse, Task, FocusSession, Dashboard, Analytics, Goal, Habit, Rule,
-  Consequence, NotificationItem, User,
+  Consequence, NotificationItem, User, AwardResponse, ChallengesResponse,
+  Achievement, MissionsResponse, Records, StreakFreeze, StreakFreezesResponse,
+  RewardsResponse,
 } from './types';
+
+export const LEVELUP_EVENT = 'lifeos-levelup';
+
+/**
+ * Centralized level-up signal: any JSON response carrying `leveled_up:true`
+ * (task/focus completion, challenge/mission/achievement claims) dispatches
+ * `lifeos-levelup` on window with detail {level, awarded_xp, total_xp} and
+ * persists `lifeos-level`. App.tsx listens and shows LevelUpModal.
+ */
+function maybeDispatchLevelUp(data: unknown): void {
+  try {
+    if (!data || typeof data !== 'object') return;
+    const d = data as { leveled_up?: unknown; level?: unknown; awarded_xp?: unknown; total_xp?: unknown };
+    if (d.leveled_up !== true) return;
+    const level = typeof d.level === 'number' ? d.level : undefined;
+    if (level !== undefined) {
+      try { localStorage.setItem('lifeos-level', String(level)); } catch { /* ignore */ }
+    }
+    window.dispatchEvent(new CustomEvent(LEVELUP_EVENT, {
+      detail: {
+        level,
+        awarded_xp: typeof d.awarded_xp === 'number' ? d.awarded_xp : undefined,
+        total_xp: typeof d.total_xp === 'number' ? d.total_xp : undefined,
+      },
+    }));
+  } catch { /* never break the request path */ }
+}
 
 const BASE: string = (import.meta.env.VITE_API_URL as string | undefined) ?? 'http://localhost:8000';
 
@@ -33,6 +62,7 @@ async function request<T>(path: string, init: RequestInit = {}): Promise<T> {
     const detail = (data as { detail?: unknown } | null)?.detail;
     throw new Error(typeof detail === 'string' ? detail : `Request failed (${res.status})`);
   }
+  maybeDispatchLevelUp(data);
   return data as T;
 }
 
@@ -59,13 +89,13 @@ export const api = {
   createTask: (body: Record<string, unknown>) => post<Task>('/tasks', body),
   updateTask: (id: number, body: Record<string, unknown>) => put<Task>(`/tasks/${id}`, body),
   deleteTask: (id: number) => del<void>(`/tasks/${id}`),
-  completeTask: (id: number) => post<Task & { xp_awarded?: number; awarded_xp?: number; total_xp?: number; level?: number }>(`/tasks/${id}/complete`),
-  uncompleteTask: (id: number) => post<Task & { xp_awarded?: number; awarded_xp?: number; total_xp?: number; level?: number }>(`/tasks/${id}/uncomplete`),
+  completeTask: (id: number) => post<Task & { xp_awarded?: number; awarded_xp?: number; total_xp?: number; level?: number; leveled_up?: boolean }>(`/tasks/${id}/complete`),
+  uncompleteTask: (id: number) => post<Task & { xp_awarded?: number; awarded_xp?: number; total_xp?: number; level?: number; leveled_up?: boolean }>(`/tasks/${id}/uncomplete`),
 
   createFocus: (body: { mode: string; duration_seconds: number; task_id?: number | null }) => post<FocusSession>('/focus-sessions', body),
   pauseFocus: (id: number) => post<FocusSession>(`/focus-sessions/${id}/pause`),
   resumeFocus: (id: number) => post<FocusSession>(`/focus-sessions/${id}/resume`),
-  completeFocus: (id: number) => post<FocusSession>(`/focus-sessions/${id}/complete`),
+  completeFocus: (id: number) => post<FocusSession & { awarded_xp?: number; xp_awarded?: number; total_xp?: number; level?: number; leveled_up?: boolean }>(`/focus-sessions/${id}/complete`),
   cancelFocus: (id: number) => post<FocusSession>(`/focus-sessions/${id}/cancel`),
   listFocus: (active?: boolean) => get<FocusSession[]>(active ? '/focus-sessions?active=true' : '/focus-sessions'),
 
@@ -94,4 +124,17 @@ export const api = {
   evaluate: () => post<{ triggered: Consequence[]; checked_tasks: number }>('/accountability/evaluate'),
   listConsequences: () => get<Consequence[]>('/accountability/consequences'),
   acknowledge: (id: number, note?: string) => post<Consequence>(`/accountability/consequences/${id}/acknowledge`, { note: note ?? '' }),
+
+  // --- Gamification v2 (Phase 5 frozen spec) ---
+  getChallenges: () => get<ChallengesResponse>('/gamification/challenges'),
+  claimChallenge: (key: string) => post<AwardResponse>(`/gamification/challenges/${encodeURIComponent(key)}/claim`),
+  getMissions: () => get<MissionsResponse>('/gamification/missions'),
+  claimMission: (key: string) => post<AwardResponse>(`/gamification/missions/${encodeURIComponent(key)}/claim`),
+  getAchievements: () => get<Achievement[]>('/achievements'),
+  claimAchievement: (key: string) => post<AwardResponse>(`/achievements/${encodeURIComponent(key)}/claim`),
+  getRecords: () => get<Records>('/gamification/records'),
+  getStreakFreezes: () => get<StreakFreezesResponse>('/gamification/streak-freezes'),
+  applyStreakFreeze: (date: string) => post<StreakFreeze | { available?: number; freezes?: StreakFreeze[] }>('/gamification/streak-freezes/apply', { date }),
+  getRewards: () => get<RewardsResponse>('/gamification/rewards'),
+  claimReward: (key: string) => post<{ key?: string; owned?: boolean; unlocked?: boolean; already_claimed?: boolean; awarded_xp?: number; total_xp?: number; level?: number; leveled_up?: boolean }>(`/gamification/rewards/${encodeURIComponent(key)}/claim`),
 };

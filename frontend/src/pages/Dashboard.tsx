@@ -1,8 +1,8 @@
-import { useCallback, useEffect, useState } from 'react';
-import { Flame, Zap, Target, Clock3, Plus, Play, CalendarClock, AlertTriangle, CheckCircle2 } from 'lucide-react';
+import { useCallback, useEffect, useState, type FormEvent } from 'react';
+import { Flame, Zap, Target, Clock3, Plus, Play, CalendarClock, AlertTriangle, CheckCircle2, Snowflake, Swords, Lock, Check } from 'lucide-react';
 import { api } from '../api';
-import type { Dashboard as DashData, Task } from '../types';
-import { Card, Empty, Spinner, PriorityBadge } from '../components/ui';
+import type { Challenge, Dashboard as DashData, Task } from '../types';
+import { Btn, Card, Empty, Spinner, PriorityBadge, inputCls, inputStyle } from '../components/ui';
 import { ProgressRing, WeeklyBars } from '../components/charts';
 import { FocusTimer } from '../components/FocusTimer';
 
@@ -16,18 +16,24 @@ function todayStr(): string {
 }
 
 export function DashboardPage({
-  onNavigate, onNewTask, notify, refreshSignal,
+  onNavigate, onNewTask, notify, refreshSignal, bumpRefresh,
 }: {
   onNavigate: (p: Page) => void;
   onNewTask: () => void;
   notify: Notify;
   refreshSignal: number;
+  bumpRefresh?: () => void;
 }) {
   const [data, setData] = useState<DashData | null>(null);
   const [tasks, setTasks] = useState<Task[]>([]);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState('');
   const [justDone, setJustDone] = useState<Set<number>>(new Set());
+  const [challenges, setChallenges] = useState<Challenge[] | null>(null);
+  const [claimingKey, setClaimingKey] = useState<string | null>(null);
+  const [freezeCount, setFreezeCount] = useState<number | null>(null);
+  const [quickTitle, setQuickTitle] = useState('');
+  const [quickBusy, setQuickBusy] = useState(false);
 
   const load = useCallback(async () => {
     setError('');
@@ -38,6 +44,10 @@ export function DashboardPage({
     } catch (e) {
       setError(e instanceof Error ? e.message : 'Failed to load dashboard');
     } finally { setLoading(false); }
+    // Gamification v2 extras are best-effort: a 404 there must not break the dashboard.
+    const [cr, fr] = await Promise.allSettled([api.getChallenges(), api.getStreakFreezes()]);
+    setChallenges(cr.status === 'fulfilled' ? (cr.value?.challenges ?? null) : null);
+    setFreezeCount(fr.status === 'fulfilled' && typeof fr.value?.available === 'number' ? fr.value.available : null);
   }, []);
 
   useEffect(() => { void load(); }, [load, refreshSignal]);
@@ -49,10 +59,45 @@ export function DashboardPage({
       setTasks((ts) => ts.map((t) => (t.id === task.id ? { ...t, status: 'completed' as const } : t)));
       const xp = res.awarded_xp ?? res.xp_awarded;
       notify(xp ? `Completed “${task.title}” — +${xp} XP` : `Completed “${task.title}”`);
+      bumpRefresh?.();
       void load();
     } catch (e) {
       notify(e instanceof Error ? e.message : 'Could not complete task', 'error');
     }
+  }
+
+  async function claimChallenge(ch: Challenge) {
+    setClaimingKey(ch.key);
+    try {
+      const res = await api.claimChallenge(ch.key);
+      if (res?.already_claimed) notify('Challenge already claimed');
+      else notify(res?.awarded_xp ? `+${res.awarded_xp} XP — ${ch.title}` : `Challenge claimed: ${ch.title}`);
+      bumpRefresh?.();
+      void load();
+    } catch (e) {
+      notify(e instanceof Error ? e.message : 'Could not claim challenge', 'error');
+    } finally { setClaimingKey(null); }
+  }
+
+  async function quickAdd(e: FormEvent) {
+    e.preventDefault();
+    const title = quickTitle.trim();
+    if (!title || quickBusy) return;
+    const endOfDay = new Date();
+    endOfDay.setHours(23, 59, 59, 999);
+    setQuickBusy(true);
+    try {
+      const created = await api.createTask({
+        title, priority: 'Medium', status: 'todo', deadline: endOfDay.toISOString(),
+      });
+      setQuickTitle('');
+      if (created?.id) setTasks((ts) => [created, ...ts.filter((t) => t.id !== created.id)]);
+      notify(`Added “${title}” for today`);
+      bumpRefresh?.();
+      void load();
+    } catch (err) {
+      notify(err instanceof Error ? err.message : 'Could not add task', 'error');
+    } finally { setQuickBusy(false); }
   }
 
   if (loading) return <Spinner label="Loading your dashboard…" />;
@@ -136,6 +181,13 @@ export function DashboardPage({
                   <Flame size={14} style={{ color: 'var(--warning)' }} /> Streak
                 </div>
                 <div className="mt-1 text-2xl font-extrabold">{data.streak_days} <span className="text-sm font-semibold" style={{ color: 'var(--text-muted)' }}>days</span></div>
+                {freezeCount !== null && (
+                  <button onClick={() => onNavigate('achievements')} title="Streak freezes available — open the Game Hub"
+                    className="mt-2 inline-flex items-center gap-1 rounded-full px-2 py-0.5 text-[11px] font-bold transition hover:opacity-80"
+                    style={{ background: 'color-mix(in srgb, var(--accent) 12%, transparent)', color: 'var(--accent)' }}>
+                    <Snowflake size={11} /> {freezeCount} freeze{freezeCount === 1 ? '' : 's'}
+                  </button>
+                )}
               </div>
               <div className="rounded-xl p-3" style={{ background: 'var(--accent-soft)' }}>
                 <div className="flex items-center gap-1.5 text-xs font-bold uppercase tracking-wide" style={{ color: 'var(--text-muted)' }}>
@@ -151,6 +203,12 @@ export function DashboardPage({
               <h3 className="text-sm font-bold uppercase tracking-wide" style={{ color: 'var(--text-muted)' }}>Today&apos;s Tasks</h3>
               <button onClick={() => onNavigate('tasks')} className="text-xs font-bold" style={{ color: 'var(--accent)' }}>View all →</button>
             </div>
+            <form onSubmit={quickAdd} className="mb-3 flex gap-2">
+              <input value={quickTitle} onChange={(e) => setQuickTitle(e.target.value)} disabled={quickBusy}
+                placeholder="Quick add a task for today…  (Enter)" className={`${inputCls} flex-1`} style={inputStyle}
+                aria-label="Quick add a task for today" />
+              <Btn type="submit" disabled={quickBusy || !quickTitle.trim()}><Plus size={15} /> {quickBusy ? 'Adding…' : 'Add'}</Btn>
+            </form>
             {todaysTasks.length === 0 ? (
               <Empty text="Nothing due today. Add a task with (+ New Task) or press N." />
             ) : (
@@ -170,6 +228,56 @@ export function DashboardPage({
                       <PriorityBadge p={t.priority} />
                       {overdue && <span className="text-[11px] font-bold" style={{ color: 'var(--danger)' }}>overdue</span>}
                       {done && <CheckCircle2 size={16} style={{ color: 'var(--success)' }} />}
+                    </li>
+                  );
+                })}
+              </ul>
+            )}
+          </Card>
+
+          <Card className="sm:col-span-2">
+            <div className="mb-2 flex items-center justify-between">
+              <h3 className="flex items-center gap-2 text-sm font-bold uppercase tracking-wide" style={{ color: 'var(--text-muted)' }}>
+                <Swords size={15} style={{ color: 'var(--accent)' }} /> Today&apos;s Challenges
+              </h3>
+              <button onClick={() => onNavigate('achievements')} className="text-xs font-bold" style={{ color: 'var(--accent)' }}>Game Hub →</button>
+            </div>
+            {!challenges || challenges.length === 0 ? (
+              <Empty text="Challenges coming… progress updates as you complete tasks today." />
+            ) : (
+              <ul className="divide-y" style={{ borderColor: 'var(--card-border)' }}>
+                {challenges.slice(0, 3).map((ch) => {
+                  const done = ch.completed || (ch.target > 0 && ch.progress >= ch.target);
+                  const pct = ch.target > 0 ? Math.max(0, Math.min(100, (ch.progress / ch.target) * 100)) : 0;
+                  const busy = claimingKey === ch.key;
+                  return (
+                    <li key={ch.key} className="flex flex-wrap items-center gap-x-3 gap-y-2 py-2.5">
+                      <div className="min-w-[150px] flex-1">
+                        <p className="text-sm font-semibold leading-snug">{ch.title}</p>
+                        <div className="mt-1.5 h-2 w-full max-w-[240px] overflow-hidden rounded-full" style={{ background: 'var(--ring-track)' }}>
+                          <div className="h-full rounded-full transition-all duration-700"
+                            style={{ width: `${pct}%`, background: 'linear-gradient(90deg, var(--accent), var(--accent-2))' }} />
+                        </div>
+                      </div>
+                      <span className="text-xs font-semibold tabular-nums" style={{ color: 'var(--text-muted)' }}>{ch.progress}/{ch.target}</span>
+                      <span className="inline-flex items-center gap-1 rounded-full px-2 py-0.5 text-[11px] font-extrabold"
+                        style={{ background: 'var(--accent-soft)', color: 'var(--accent)' }}>
+                        <Zap size={11} /> +{ch.xp_reward} XP
+                      </span>
+                      {ch.claimed ? (
+                        <span className="inline-flex items-center gap-1 rounded-lg px-2.5 py-1.5 text-xs font-bold"
+                          style={{ background: 'color-mix(in srgb, var(--success) 14%, transparent)', color: 'var(--success)' }}>
+                          <Check size={13} /> Claimed
+                        </span>
+                      ) : done ? (
+                        <Btn onClick={() => void claimChallenge(ch)} disabled={busy} className="claim-ready !px-2.5 !py-1.5 !text-xs">
+                          {busy ? 'Claiming…' : 'Claim'}
+                        </Btn>
+                      ) : (
+                        <span className="inline-flex items-center gap-1 text-xs font-semibold" style={{ color: 'var(--text-muted)' }}>
+                          <Lock size={12} /> In progress
+                        </span>
+                      )}
                     </li>
                   );
                 })}

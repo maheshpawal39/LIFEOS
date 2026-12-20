@@ -18,6 +18,11 @@ export interface FocusSession {
   started_at: string; ends_at: string | null; elapsed_seconds: number; paused_seconds: number; created_at: string;
 }
 export interface User { id: number; email: string; name: string | null; total_xp?: number; level?: number; }
+/** Response shape of every XP-awarding endpoint (Phase 5 spec). */
+export interface AwardResponse {
+  awarded_xp: number; total_xp: number; level: number; leveled_up: boolean;
+  already_claimed?: boolean;
+}
 export interface AuthResponse { access_token: string; token_type: string; user: User; }
 export interface Dashboard {
   date: string; total_xp: number; level: number; xp_to_next_level: number; level_progress: number;
@@ -28,7 +33,36 @@ export interface Dashboard {
   weekly: { date: string; completed: number; planned: number; focus_minutes: number }[];
   achievements: Achievement[];
 }
-export interface Achievement { key: string; name: string; description: string; unlocked: boolean; icon_name?: string | null; }
+export interface Achievement {
+  key: string; name: string; description: string; unlocked: boolean;
+  xp_reward?: number; claimed?: boolean;
+  icon?: string | null; icon_name?: string | null;
+}
+export interface Challenge {
+  key: string; title: string; metric?: string; target: number; progress: number;
+  completed: boolean; claimed: boolean; xp_reward: number;
+}
+export interface ChallengesResponse { date: string; challenges: Challenge[]; }
+export interface Mission {
+  key: string; title: string; metric?: string; target: number; progress: number;
+  completed: boolean; claimed: boolean; xp_reward: number;
+}
+export interface MissionsResponse { week_start: string; week_end: string; missions: Mission[]; }
+export interface Records {
+  current_streak: number; best_streak: number; total_xp: number; level: number;
+  total_tasks_completed: number; total_focus_minutes: number;
+  best_day: { date: string; tasks_completed: number } | null;
+  max_focus_day: { date: string; minutes: number } | null;
+  perfect_days: number;
+  last_30_days: { date: string; productive: boolean }[];
+}
+export interface StreakFreeze { id: number; source: string; earned_at: string; used_for_date: string | null; }
+export interface StreakFreezesResponse { available: number; freezes: StreakFreeze[]; }
+export interface Reward {
+  key: string; title: string; kind: 'title' | 'frame'; unlock_level: number;
+  unlocked: boolean; owned: boolean;
+}
+export interface RewardsResponse { rewards: Reward[]; }
 export interface Analytics {
   weekly: { date: string; completed: number; planned: number; focus_minutes: number }[];
   category: { done: number; total: number; by_category: Record<string, { done: number; total: number }> };

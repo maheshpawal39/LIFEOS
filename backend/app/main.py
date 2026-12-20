@@ -1,4 +1,4 @@
-import os, math, hashlib, hmac, secrets, datetime as dtmod
+import os, math, hashlib, hmac, secrets, random, datetime as dtmod
 from datetime import datetime, timedelta, timezone, date
 from typing import Optional, Any, List
 
@@ -12,7 +12,8 @@ from sqlalchemy.orm import Session
 
 from .database import Base, engine, get_db
 from .models import (User, Category, Task, Subtask, FocusSession, Goal, Habit, HabitLog,
-                     AccountabilityRule, ConsequenceLog, XPTransaction, Notification, utcnow)
+                     AccountabilityRule, ConsequenceLog, XPTransaction, Notification, StreakFreeze,
+                     UserReward, utcnow)
 
 Base.metadata.create_all(bind=engine)
 
@@ -132,6 +133,19 @@ def add_xp(db, user_id, amount, reason, key):
         return None
     return tx
 
+def award_xp(db, user_id, amount, reason, idempotency_key):
+    """Award XP once (idempotency_key UNIQUE discipline via add_xp).
+    Returns (awarded:int, leveled_up:bool). awarded is 0 if already awarded.
+    user_id may be a User object. leveled_up = level_for(after) > level_for(before).
+    NOTE: no commit here; caller commits (keeps existing tx/task semantics)."""
+    uid = user_id.id if hasattr(user_id, "id") else int(user_id)
+    before_level = level_for(total_xp(db, uid))
+    tx = add_xp(db, uid, int(amount), reason, idempotency_key)
+    if not tx:
+        return 0, False
+    leveled_up = level_for(total_xp(db, uid)) > before_level
+    return int(amount), bool(leveled_up)
+
 # ---------- serializers ----------
 def ser_subtask(s):
     return {"id": s.id, "title": s.title, "completed": bool(s.completed), "position": s.position}
@@ -240,6 +254,111 @@ def streak_from_dates(dates_set, today=None):
         cur -= timedelta(days=1)
     return n
 
+# ---------- gamification v2 helpers (Phase 5) ----------
+# Date convention (documented choice): ALL day boundaries are UTC dates of the
+# stored naive-UTC datetimes (completed_at, ended_at, created_at, deadline,
+# triggered_at). This matches existing dashboard/weekly code.
+def parse_date_value(v):
+    if v is None:
+        return None
+    if isinstance(v, datetime):
+        return v.date()
+    if isinstance(v, date):
+        return v
+    if isinstance(v, str):
+        s = v.strip()
+        try:
+            return date.fromisoformat(s[:10])
+        except Exception:
+            return None
+    return None
+
+def freeze_dates(db, user_id):
+    rows = db.query(StreakFreeze).filter(StreakFreeze.user_id == user_id).all()
+    out = set()
+    for r in rows:
+        d = parse_date_value(getattr(r, "used_for_date", None))
+        if d:
+            out.add(d)
+    return out
+
+def productive_dates(db, user_id, tasks=None):
+    """Productive day = >=1 task completion that UTC date OR a streak freeze
+    applied for that date (used_for_date). Single helper used by dashboard,
+    achievements, records and weekly-active mission."""
+    if tasks is None:
+        tasks = db.query(Task).filter(Task.user_id == user_id).all()
+    out = {t.completed_at.date() for t in tasks if t.completed_at}
+    out |= freeze_dates(db, user_id)
+    return out
+
+def best_streak_from_dates(dates_set):
+    if not dates_set:
+        return 0
+    best = 0
+    run = 0
+    prev = None
+    for d in sorted(dates_set):
+        if prev is not None and (d - prev).days == 1:
+            run += 1
+        else:
+            run = 1
+        if run > best:
+            best = run
+        prev = d
+    return best
+
+def streak_values(db, user_id, tasks=None, today=None):
+    prod = productive_dates(db, user_id, tasks)
+    current = streak_from_dates(prod, today)
+    return current, best_streak_from_dates(prod), prod
+
+def focus_secs_of(s):
+    # consistent with existing weekly/dashboard calc: accumulated or duration fallback
+    return (s.accumulated_seconds or s.duration_seconds or 0)
+
+def focus_minutes_for(db, user_id, sessions=None):
+    if sessions is None:
+        sessions = db.query(FocusSession).filter(FocusSession.user_id == user_id, FocusSession.status == "completed", FocusSession.mode.in_(FOCUS_LIKE)).all()
+    return sum(focus_secs_of(s) for s in sessions) // 60
+
+def planned_tasks_for_day(tasks, d):
+    """Planned-that-day definition must match dashboard weekly planned:
+    created that UTC day OR deadline that UTC day."""
+    out = []
+    for t in tasks:
+        if (t.created_at and t.created_at.date() == d) or (t.deadline and t.deadline.date() == d):
+            out.append(t)
+    return out
+
+def perfect_day_dates(tasks, today=None):
+    """Past days (strictly before today) with planned>=3 and EVERY planned
+    task (planned-that-day set above) has status completed (whenever it was
+    completed). Cancelled/other statuses make it imperfect."""
+    if today is None:
+        today = now_utc().date()
+    cand = set()
+    for t in tasks:
+        if t.created_at and t.created_at.date() < today:
+            cand.add(t.created_at.date())
+        if t.deadline and t.deadline.date() < today:
+            cand.add(t.deadline.date())
+    out = []
+    for d in sorted(cand):
+        planned = planned_tasks_for_day(tasks, d)
+        if len(planned) >= 3 and all(t.status == "completed" for t in planned):
+            out.append(d)
+    return out
+
+def ser_freeze(f):
+    d = parse_date_value(getattr(f, "used_for_date", None))
+    return {"id": f.id, "source": f.source, "earned_at": fmt(f.earned_at),
+            "used_for_date": d.isoformat() if d else None, "user_id": f.user_id}
+
+def available_freezes_count(db, user_id):
+    rows = db.query(StreakFreeze).filter(StreakFreeze.user_id == user_id).all()
+    return sum(1 for r in rows if parse_date_value(getattr(r, "used_for_date", None)) is None)
+
 def ser_habit(db, h):
     dates = habit_dates(db, h.id)
     today = now_utc().date()
@@ -279,30 +398,186 @@ def weekly_stats(db, user_id, days=7):
         out.append({"date": d.isoformat(), "completed": completed, "planned": planned, "focus_minutes": focus_secs // 60})
     return out
 
+# Achievement definitions v2: (key, name, description, xp_reward, icon) - order
+# preserves original 8 first for backward compat, then new keys appended.
+# unlocked is derived live; claimed = xp tx `achievement:{user_id}:{key}` exists.
+ACHIEVEMENT_DEFS = [
+    ("first_task", "First Task", "Complete your first task", 10, "trophy"),
+    ("five_tasks", "Five Tasks", "Complete 5 tasks", 50, "target"),
+    ("daily_goal", "Daily Goal", "Earn 100 XP in a single day", 100, "sun"),
+    ("seven_streak", "7-Day Streak", "Maintain a 7-day streak", 200, "flame"),
+    ("hundred_xp", "100 XP", "Reach 100 total XP", 100, "star"),
+    ("focus_60", "Focus 60", "Focus for 60 minutes total", 50, "timer"),
+    ("focus_600", "Focus 600", "Focus for 600 minutes total", 150, "timer"),
+    ("no_miss_week", "No Miss Week", "No missed deadlines this week with a completion", 100, "shield"),
+    ("thirty_tasks", "Thirty Tasks", "Complete 30 tasks", 150, "trophy"),
+    ("level_5", "Level 5", "Reach level 5", 200, "star"),
+    ("focus_1500", "Focus 1500", "Focus for 1500 minutes total", 400, "timer"),
+    ("perfect_day", "Perfect Day", "Complete all planned tasks on a day (3+ planned)", 150, "sun"),
+]
+ACHIEVEMENT_BY_KEY = {d[0]: {"key": d[0], "name": d[1], "description": d[2], "xp_reward": d[3], "icon": d[4]} for d in ACHIEVEMENT_DEFS}
+
 def achievements(db, user):
     tasks = db.query(Task).filter(Task.user_id == user.id).all()
     tasks_completed = sum(1 for t in tasks if t.status == "completed")
     xp = total_xp(db, user.id)
-    xp_today = db.query(func.coalesce(func.sum(XPTransaction.amount), 0)).filter(
-        XPTransaction.user_id == user.id, func.date(XPTransaction.created_at) == now_utc().date().isoformat()).scalar()
+    lvl = level_for(xp)
+    # daily_goal: >=100 XP earned any single UTC day (sum of tx amounts that date)
+    per_day = {}
+    for tx in db.query(XPTransaction).filter(XPTransaction.user_id == user.id).all():
+        if tx.created_at:
+            dd = tx.created_at.date()
+            per_day[dd] = per_day.get(dd, 0) + (tx.amount or 0)
+    daily_ok = any(v >= 100 for v in per_day.values())
     sessions = db.query(FocusSession).filter(FocusSession.user_id == user.id, FocusSession.status == "completed", FocusSession.mode.in_(FOCUS_LIKE)).all()
-    focus_minutes = sum((s.accumulated_seconds or s.duration_seconds or 0) for s in sessions) // 60
-    comp_dates = {t.completed_at.date() for t in tasks if t.completed_at}
-    streak = streak_from_dates(comp_dates)
+    focus_minutes = sum(focus_secs_of(s) for s in sessions) // 60
+    cur_streak, best_streak, _prod = streak_values(db, user.id, tasks)
+    streak_ok = max(cur_streak, best_streak) >= 7
     seven_ago = now_utc() - timedelta(days=7)
     recent_conseq = db.query(ConsequenceLog).filter(ConsequenceLog.user_id == user.id, ConsequenceLog.triggered_at >= seven_ago).count()
     recent_completed = sum(1 for t in tasks if t.completed_at and t.completed_at >= seven_ago)
-    defs = [
-        ("first_task", "First Task", "Complete your first task", tasks_completed >= 1, "trophy"),
-        ("five_tasks", "Five Tasks", "Complete 5 tasks", tasks_completed >= 5, "target"),
-        ("daily_goal", "Daily Goal", "Earn 100 XP in a day", int(xp_today or 0) >= 100, "sun"),
-        ("seven_streak", "7-Day Streak", "Maintain a 7-day streak", streak >= 7, "flame"),
-        ("hundred_xp", "100 XP", "Reach 100 total XP", xp >= 100, "star"),
-        ("focus_60", "Focus 60", "Focus for 60 minutes total", focus_minutes >= 60, "timer"),
-        ("focus_600", "Focus 600", "Focus for 600 minutes total", focus_minutes >= 600, "timer"),
-        ("no_miss_week", "No Miss Week", "No missed deadlines this week with a completion", recent_completed >= 1 and recent_conseq == 0, "shield"),
-    ]
-    return [{"key": k, "name": n, "description": d, "unlocked": bool(u), "icon_name": icon} for k, n, d, u, icon in defs]
+    perfect_ok = len(perfect_day_dates(tasks)) >= 1
+    unlocked_by_key = {
+        "first_task": tasks_completed >= 1,
+        "five_tasks": tasks_completed >= 5,
+        "daily_goal": daily_ok,
+        "seven_streak": streak_ok,
+        "hundred_xp": xp >= 100,
+        "focus_60": focus_minutes >= 60,
+        "focus_600": focus_minutes >= 600,
+        "no_miss_week": recent_completed >= 1 and recent_conseq == 0,
+        "thirty_tasks": tasks_completed >= 30,
+        "level_5": lvl >= 5,
+        "focus_1500": focus_minutes >= 1500,
+        "perfect_day": perfect_ok,
+    }
+    out = []
+    for key, name, desc, xp_reward, icon in ACHIEVEMENT_DEFS:
+        claimed = find_xp(db, user.id, f"achievement:{user.id}:{key}") is not None
+        out.append({"key": key, "name": name, "description": desc, "xp_reward": xp_reward,
+                    "icon": icon, "icon_name": icon, "unlocked": bool(unlocked_by_key.get(key)),
+                    "claimed": claimed})
+    return out
+
+# ---------- daily challenges / weekly missions / rewards (Phase 5) ----------
+CHALLENGE_TEMPLATES = [
+    {"key": "tasks_3", "title": "Complete 3 tasks today", "metric": "tasks_completed_today", "target": 3, "xp_reward": 50},
+    {"key": "focus_25", "title": "Focus for 25 minutes today", "metric": "focus_minutes_today", "target": 25, "xp_reward": 50},
+    {"key": "high_1", "title": "Complete 1 High/Critical task today", "metric": "high_completed_today", "target": 1, "xp_reward": 40},
+    {"key": "habit_1", "title": "Log any habit today", "metric": "habits_logged_today", "target": 1, "xp_reward": 20},
+    {"key": "on_time_1", "title": "Complete 1 task before its deadline today", "metric": "on_time_today", "target": 1, "xp_reward": 40},
+    {"key": "no_overdue", "title": "Finish the day with zero overdue tasks", "metric": "overdue_now", "target": 1, "xp_reward": 30},
+]
+CHALLENGE_BY_KEY = {t["key"]: t for t in CHALLENGE_TEMPLATES}
+
+MISSION_TEMPLATES = [
+    {"key": "week_tasks_15", "title": "Complete 15 tasks this week", "target": 15, "xp_reward": 300},
+    {"key": "week_focus_300", "title": "Focus for 300 minutes this week", "target": 300, "xp_reward": 250},
+    {"key": "week_active_5", "title": "Be productive on 5 distinct days this week", "target": 5, "xp_reward": 200},
+    {"key": "week_high_5", "title": "Complete 5 High/Critical tasks this week", "target": 5, "xp_reward": 200},
+    {"key": "week_discipline", "title": "No consequences this week and complete 5 tasks", "target": 5, "xp_reward": 200},
+]
+MISSION_BY_KEY = {t["key"]: t for t in MISSION_TEMPLATES}
+
+REWARD_CATALOG = [
+    {"key": "title_beginner", "title": "Beginner", "kind": "title", "unlock_level": 1, "icon": "sprout"},
+    {"key": "title_scholar", "title": "Scholar", "kind": "title", "unlock_level": 3, "icon": "book"},
+    {"key": "title_focused", "title": "Focused", "kind": "title", "unlock_level": 5, "icon": "target"},
+    {"key": "title_discipline_machine", "title": "Discipline Machine", "kind": "title", "unlock_level": 8, "icon": "flame"},
+    {"key": "title_lifeos_legend", "title": "LIFEOS Legend", "kind": "title", "unlock_level": 12, "icon": "crown"},
+    {"key": "frame_bronze", "title": "Bronze Frame", "kind": "frame", "unlock_level": 2, "icon": "frame"},
+    {"key": "frame_violet", "title": "Violet Frame", "kind": "frame", "unlock_level": 6, "icon": "frame"},
+    {"key": "frame_gold", "title": "Gold Frame", "kind": "frame", "unlock_level": 10, "icon": "frame"},
+]
+REWARD_BY_KEY = {r["key"]: r for r in REWARD_CATALOG}
+
+def picked_challenges(user_id, today):
+    """Deterministic 3/day: sha256(f"{user_id}:{date_iso}") seed -> Random.sample.
+    Stable within day, differs per user/day. (Python hash() is randomized, avoid.)"""
+    seed_str = f"{user_id}:{today.isoformat()}"
+    seed_int = int(hashlib.sha256(seed_str.encode()).hexdigest()[:16], 16)
+    rng = random.Random(seed_int)
+    return rng.sample(CHALLENGE_TEMPLATES, 3)
+
+def today_metrics(db, user_id, today=None):
+    if today is None:
+        today = now_utc().date()
+    now = now_utc()
+    tasks = db.query(Task).filter(Task.user_id == user_id).all()
+    sessions = db.query(FocusSession).filter(FocusSession.user_id == user_id, FocusSession.status == "completed", FocusSession.mode.in_(FOCUS_LIKE)).all()
+    habit_logs_today = 0
+    for log in db.query(HabitLog).filter(HabitLog.user_id == user_id).all():
+        if log.completed_at and log.completed_at.date() == today:
+            habit_logs_today += 1
+    completed_today = [t for t in tasks if t.completed_at and t.completed_at.date() == today]
+    focus_today_secs = sum(focus_secs_of(s) for s in sessions if s.ended_at and s.ended_at.date() == today)
+    overdue_now = sum(1 for t in tasks if t.status not in ("completed", "cancelled") and t.deadline and t.deadline < now)
+    planned_today = len(planned_tasks_for_day(tasks, today))
+    no_overdue_ok = (overdue_now == 0 and planned_today >= 1)
+    metrics = {
+        "tasks_completed_today": len(completed_today),
+        "focus_minutes_today": focus_today_secs // 60,
+        "high_completed_today": sum(1 for t in completed_today if (t.priority or "") in ("High", "Critical")),
+        "habits_logged_today": habit_logs_today,
+        "on_time_today": sum(1 for t in completed_today if t.deadline and t.completed_at and t.completed_at <= t.deadline),
+        # progress for no_overdue is 1/0 (target 1): 1 iff overdue==0 AND planned>=1
+        "overdue_now": 1 if no_overdue_ok else 0,
+        "_overdue_count": overdue_now,
+        "_planned_today": planned_today,
+    }
+    return metrics
+
+def challenge_progress(tpl, metrics):
+    if tpl["key"] == "no_overdue":
+        prog = metrics.get("overdue_now", 0)
+        return prog, prog >= 1
+    prog = metrics.get(tpl["metric"], 0)
+    return prog, prog >= tpl["target"]
+
+def challenge_claimed(db, user_id, today, key):
+    return find_xp(db, user_id, f"challenge:{user_id}:{today.isoformat()}:{key}") is not None
+
+def week_range(today=None):
+    if today is None:
+        today = now_utc().date()
+    start = today - timedelta(days=today.weekday())  # Monday
+    end = start + timedelta(days=6)
+    return start, end
+
+def mission_metrics(db, user_id, week_start=None, week_end=None):
+    if week_start is None:
+        week_start, week_end = week_range()
+    tasks = db.query(Task).filter(Task.user_id == user_id).all()
+    def in_week_completed(t):
+        return t.completed_at and week_start <= t.completed_at.date() <= week_end
+    comps = [t for t in tasks if in_week_completed(t)]
+    sessions = db.query(FocusSession).filter(FocusSession.user_id == user_id, FocusSession.status == "completed", FocusSession.mode.in_(FOCUS_LIKE)).all()
+    focus_secs = sum(focus_secs_of(s) for s in sessions if s.ended_at and week_start <= s.ended_at.date() <= week_end)
+    prod = productive_dates(db, user_id, tasks)
+    active_days = sum(1 for d in prod if week_start <= d <= week_end)
+    cons_in_week = 0
+    for c in db.query(ConsequenceLog).filter(ConsequenceLog.user_id == user_id).all():
+        if c.triggered_at and week_start <= c.triggered_at.date() <= week_end:
+            cons_in_week += 1
+    high_week = sum(1 for t in comps if (t.priority or "") in ("High", "Critical"))
+    return {
+        "week_tasks_15": (len(comps), len(comps) >= 15),
+        "week_focus_300": (focus_secs // 60, (focus_secs // 60) >= 300),
+        "week_active_5": (active_days, active_days >= 5),
+        "week_high_5": (high_week, high_week >= 5),
+        "week_discipline": (len(comps), len(comps) >= 5 and cons_in_week == 0),
+    }
+
+def mission_claimed(db, user_id, week_start, key):
+    return find_xp(db, user_id, f"mission:{user_id}:{week_start.isoformat()}:{key}") is not None
+
+def claim_response(db, user_id, awarded, leveled_up, already=False, extra=None):
+    xp, lvl, _, _ = xp_meta(db, user_id)
+    out = {"awarded_xp": int(awarded), "xp_awarded": int(awarded), "total_xp": xp, "level": lvl,
+           "leveled_up": bool(leveled_up), "already_claimed": bool(already)}
+    if extra:
+        out.update(extra)
+    return out
 
 # ---------- accountability evaluate ----------
 def evaluate_accountability(db, user_id):
@@ -431,6 +706,9 @@ class HabitIn(BaseModel):
 class CategoryIn(BaseModel):
     name: str
     color: Optional[str] = None
+
+class FreezeApplyIn(BaseModel):
+    date: str
 
 # ---------- routes ----------
 @app.get("/")
@@ -575,18 +853,14 @@ def complete_task(task_id: int, user: User = Depends(get_current_user), db: Sess
     base = XP_BY_PRIORITY.get(task.priority or "Medium", 20)
     amount = base + (10 if task.deadline and task.deadline > now else 0)
     key = f"task_complete:{task.id}"
-    existing = find_xp(db, user.id, key)
-    awarded = 0
-    if not existing:
-        tx = add_xp(db, user.id, amount, "task_complete", key)
-        awarded = amount if tx else 0
+    awarded, leveled_up = award_xp(db, user.id, amount, "task_complete", key)
     if task.status != "completed" or not task.completed_at:
         task.status = "completed"; task.completed_at = now
     task.updated_at = now
     db.commit(); db.refresh(task)
     xp, lvl, _, _ = xp_meta(db, user.id)
     out = ser_task(db, task)
-    out.update({"xp_awarded": awarded, "awarded_xp": awarded, "total_xp": xp, "level": lvl})
+    out.update({"xp_awarded": awarded, "awarded_xp": awarded, "total_xp": xp, "level": lvl, "leveled_up": leveled_up})
     return out
 
 @app.post("/tasks/{task_id}/uncomplete")
@@ -594,17 +868,16 @@ def uncomplete_task(task_id: int, user: User = Depends(get_current_user), db: Se
     task = get_own_task(db, user, task_id)
     now = now_utc()
     awarded = 0
+    leveled_up = False
     complete_tx = find_xp(db, user.id, f"task_complete:{task.id}")
     uncomplete_tx = find_xp(db, user.id, f"task_uncomplete:{task.id}")
     if complete_tx and not uncomplete_tx:
-        tx = add_xp(db, user.id, -complete_tx.amount, "task_uncomplete", f"task_uncomplete:{task.id}")
-        if tx:
-            awarded = -complete_tx.amount
+        awarded, leveled_up = award_xp(db, user.id, -complete_tx.amount, "task_uncomplete", f"task_uncomplete:{task.id}")
     task.status = "todo"; task.completed_at = None; task.updated_at = now
     db.commit(); db.refresh(task)
     xp, lvl, _, _ = xp_meta(db, user.id)
     out = ser_task(db, task)
-    out.update({"xp_awarded": awarded, "awarded_xp": awarded, "total_xp": xp, "level": lvl})
+    out.update({"xp_awarded": awarded, "awarded_xp": awarded, "total_xp": xp, "level": lvl, "leveled_up": leveled_up})
     return out
 
 # categories (extra, harmless)
@@ -691,7 +964,10 @@ def resume_focus(sid: int, user: User = Depends(get_current_user), db: Session =
 def complete_focus(sid: int, user: User = Depends(get_current_user), db: Session = Depends(get_db)):
     s = get_own_focus(db, user, sid)
     if s.status == "completed":
-        return ser_focus(s)
+        xp, lvl, _, _ = xp_meta(db, user.id)
+        out = ser_focus(s)
+        out.update({"xp_awarded": 0, "awarded_xp": 0, "total_xp": xp, "level": lvl, "leveled_up": False})
+        return out
     if s.status == "cancelled":
         raise HTTPException(status_code=400, detail="session cancelled")
     now = now_utc()
@@ -702,15 +978,20 @@ def complete_focus(sid: int, user: User = Depends(get_current_user), db: Session
         pass
     # award + add minutes only on first completion (status transition handled above)
     elapsed = s.accumulated_seconds or 0
+    awarded = 0
+    leveled_up = False
     if s.mode in FOCUS_LIKE and elapsed >= 60:
-        add_xp(db, user.id, 10, "focus_complete", f"focus:{s.id}")
+        awarded, leveled_up = award_xp(db, user.id, 10, "focus_complete", f"focus:{s.id}")
     if s.task_id:
         t = db.query(Task).filter(Task.id == s.task_id, Task.user_id == user.id).first()
         if t:
             t.actual_minutes = (t.actual_minutes or 0) + (elapsed // 60)
             t.updated_at = now
     db.commit(); db.refresh(s)
-    return ser_focus(s, now)
+    xp, lvl, _, _ = xp_meta(db, user.id)
+    out = ser_focus(s, now)
+    out.update({"xp_awarded": awarded, "awarded_xp": awarded, "total_xp": xp, "level": lvl, "leveled_up": leveled_up})
+    return out
 
 @app.post("/focus-sessions/{sid}/cancel")
 def cancel_focus(sid: int, user: User = Depends(get_current_user), db: Session = Depends(get_db)):
@@ -810,8 +1091,7 @@ def dashboard(user: User = Depends(get_current_user), db: Session = Depends(get_
     productivity = round((today_done / len(today_total_set) * 100) if today_total_set else 0, 1)
     if productivity > 100:
         productivity = 100.0
-    comp_dates = {t.completed_at.date() for t in tasks if t.completed_at}
-    streak = streak_from_dates(comp_dates, today)
+    streak, _best_streak, _prod = streak_values(db, user.id, tasks, today)
     sessions = db.query(FocusSession).filter(FocusSession.user_id == user.id, FocusSession.status == "completed", FocusSession.mode.in_(FOCUS_LIKE)).all()
     focus_today_secs = sum((s.accumulated_seconds or s.duration_seconds or 0) for s in sessions if s.ended_at and s.ended_at.date() == today)
     active = db.query(FocusSession).filter(FocusSession.user_id == user.id, FocusSession.status.in_(["running", "paused"])).order_by(FocusSession.created_at.desc(), FocusSession.id.desc()).first()
@@ -831,6 +1111,8 @@ def dashboard(user: User = Depends(get_current_user), db: Session = Depends(get_
         "overdue": [ser_task(db, t) for t in overdue],
         "notifications_unread": unread, "weekly": weekly,
         "achievements": achievements(db, user),
+        "streak_freezes_available": available_freezes_count(db, user.id),
+        "available_streak_freezes": available_freezes_count(db, user.id),
     }
 
 @app.get("/analytics")
@@ -989,6 +1271,203 @@ def log_habit(hid: int, user: User = Depends(get_current_user), db: Session = De
         db.add(HabitLog(habit_id=h.id, user_id=user.id, completed_at=now_utc()))
         db.commit(); db.refresh(h)
     return ser_habit(db, h)
+
+# ---------- gamification v2 routes ----------
+@app.get("/gamification/challenges")
+def get_challenges(user: User = Depends(get_current_user), db: Session = Depends(get_db)):
+    today = now_utc().date()
+    metrics = today_metrics(db, user.id, today)
+    out = []
+    for tpl in picked_challenges(user.id, today):
+        prog, completed = challenge_progress(tpl, metrics)
+        out.append({"key": tpl["key"], "title": tpl["title"], "metric": tpl["metric"],
+                    "target": tpl["target"], "progress": prog, "completed": bool(completed),
+                    "claimed": challenge_claimed(db, user.id, today, tpl["key"]),
+                    "xp_reward": tpl["xp_reward"]})
+    return {"date": today.isoformat(), "challenges": out}
+
+@app.post("/gamification/challenges/{key}/claim")
+def claim_challenge(key: str, user: User = Depends(get_current_user), db: Session = Depends(get_db)):
+    tpl = CHALLENGE_BY_KEY.get(key)
+    if not tpl:
+        raise HTTPException(status_code=404, detail="challenge not found")
+    today = now_utc().date()
+    # already-claimed takes precedence (idempotent re-claim even if progress later drops)
+    if challenge_claimed(db, user.id, today, key):
+        return claim_response(db, user.id, 0, False, already=True, extra={"key": key, "date": today.isoformat()})
+    picked_keys = {t["key"] for t in picked_challenges(user.id, today)}
+    if key not in picked_keys:
+        raise HTTPException(status_code=400, detail="challenge not available today")
+    metrics = today_metrics(db, user.id, today)
+    _prog, completed = challenge_progress(tpl, metrics)
+    if not completed:
+        raise HTTPException(status_code=400, detail="challenge not completed")
+    awarded, leveled_up = award_xp(db, user.id, tpl["xp_reward"], "challenge",
+                                   f"challenge:{user.id}:{today.isoformat()}:{key}")
+    db.commit()
+    return claim_response(db, user.id, awarded, leveled_up, already=False, extra={"key": key, "date": today.isoformat()})
+
+@app.get("/gamification/missions")
+def get_missions(user: User = Depends(get_current_user), db: Session = Depends(get_db)):
+    ws, we = week_range()
+    mm = mission_metrics(db, user.id, ws, we)
+    out = []
+    for tpl in MISSION_TEMPLATES:
+        prog, completed = mm[tpl["key"]]
+        out.append({"key": tpl["key"], "title": tpl["title"], "target": tpl["target"],
+                    "progress": prog, "completed": bool(completed),
+                    "claimed": mission_claimed(db, user.id, ws, tpl["key"]),
+                    "xp_reward": tpl["xp_reward"]})
+    return {"week_start": ws.isoformat(), "week_end": we.isoformat(), "missions": out}
+
+@app.post("/gamification/missions/{key}/claim")
+def claim_mission(key: str, user: User = Depends(get_current_user), db: Session = Depends(get_db)):
+    tpl = MISSION_BY_KEY.get(key)
+    if not tpl:
+        raise HTTPException(status_code=404, detail="mission not found")
+    ws, we = week_range()
+    if mission_claimed(db, user.id, ws, key):
+        return claim_response(db, user.id, 0, False, already=True,
+                              extra={"key": key, "week_start": ws.isoformat(), "week_end": we.isoformat()})
+    mm = mission_metrics(db, user.id, ws, we)
+    _prog, completed = mm[key]
+    if not completed:
+        raise HTTPException(status_code=400, detail="mission not completed")
+    awarded, leveled_up = award_xp(db, user.id, tpl["xp_reward"], "mission",
+                                   f"mission:{user.id}:{ws.isoformat()}:{key}")
+    db.commit()
+    return claim_response(db, user.id, awarded, leveled_up, already=False,
+                          extra={"key": key, "week_start": ws.isoformat(), "week_end": we.isoformat()})
+
+@app.get("/achievements")
+def list_achievements(user: User = Depends(get_current_user), db: Session = Depends(get_db)):
+    return achievements(db, user)
+
+@app.post("/achievements/{key}/claim")
+def claim_achievement(key: str, user: User = Depends(get_current_user), db: Session = Depends(get_db)):
+    tpl = ACHIEVEMENT_BY_KEY.get(key)
+    if not tpl:
+        raise HTTPException(status_code=404, detail="achievement not found")
+    current = {a["key"]: a for a in achievements(db, user)}
+    item = current.get(key)
+    if not item or not item["unlocked"]:
+        # already-claimed check after unlocked: if claimed it was unlocked at claim time.
+        # But a claimed-then-no-longer-unlocked achievement should still report already_claimed.
+        if find_xp(db, user.id, f"achievement:{user.id}:{key}"):
+            return claim_response(db, user.id, 0, False, already=True, extra={"key": key, "xp_reward": tpl["xp_reward"]})
+        raise HTTPException(status_code=400, detail="achievement locked")
+    if item["claimed"]:
+        return claim_response(db, user.id, 0, False, already=True, extra={"key": key, "xp_reward": tpl["xp_reward"]})
+    awarded, leveled_up = award_xp(db, user.id, tpl["xp_reward"], f"achievement:{key}",
+                                   f"achievement:{user.id}:{key}")
+    # seven_streak also grants exactly ONE streak freeze, once (guarded by tx existence above:
+    # reaching here means no achievement tx existed, and award created it now).
+    if awarded and key == "seven_streak":
+        db.add(StreakFreeze(user_id=user.id, source="achievement:seven_streak", earned_at=now_utc(), used_for_date=None))
+    db.commit()
+    return claim_response(db, user.id, awarded, leveled_up, already=False, extra={"key": key, "xp_reward": tpl["xp_reward"]})
+
+@app.get("/gamification/records")
+def get_records(user: User = Depends(get_current_user), db: Session = Depends(get_db)):
+    today = now_utc().date()
+    tasks = db.query(Task).filter(Task.user_id == user.id).all()
+    xp, lvl, _, _ = xp_meta(db, user.id)
+    current, best, prod = streak_values(db, user.id, tasks, today)
+    total_done = sum(1 for t in tasks if t.status == "completed")
+    sessions = db.query(FocusSession).filter(FocusSession.user_id == user.id, FocusSession.status == "completed", FocusSession.mode.in_(FOCUS_LIKE)).all()
+    total_focus = focus_minutes_for(db, user.id, sessions)
+    # best_day by completed_at date count (earliest wins ties)
+    comp_by_date = {}
+    for t in tasks:
+        if t.completed_at:
+            d = t.completed_at.date(); comp_by_date[d] = comp_by_date.get(d, 0) + 1
+    best_day = None
+    for d in sorted(comp_by_date):
+        if best_day is None or comp_by_date[d] > best_day["tasks_completed"]:
+            best_day = {"date": d.isoformat(), "tasks_completed": comp_by_date[d]}
+    # max_focus_day by ended_at date minutes (earliest wins ties)
+    focus_by_date = {}
+    for s in sessions:
+        if s.ended_at:
+            d = s.ended_at.date(); focus_by_date[d] = focus_by_date.get(d, 0) + focus_secs_of(s)
+    max_focus_day = None
+    for d in sorted(focus_by_date):
+        mins = focus_by_date[d] // 60
+        if max_focus_day is None or mins > max_focus_day["minutes"]:
+            max_focus_day = {"date": d.isoformat(), "minutes": mins}
+    perfect = len(perfect_day_dates(tasks, today))
+    last30 = []
+    for offset in range(29, -1, -1):
+        d = today - timedelta(days=offset)
+        last30.append({"date": d.isoformat(), "productive": d in prod})
+    return {"current_streak": current, "best_streak": best, "total_xp": xp, "level": lvl,
+            "total_tasks_completed": total_done, "total_focus_minutes": total_focus,
+            "best_day": best_day, "max_focus_day": max_focus_day, "perfect_days": perfect,
+            "last_30_days": last30}
+
+@app.get("/gamification/streak-freezes")
+def list_freezes(user: User = Depends(get_current_user), db: Session = Depends(get_db)):
+    rows = db.query(StreakFreeze).filter(StreakFreeze.user_id == user.id).order_by(StreakFreeze.id.asc()).all()
+    available = sum(1 for r in rows if parse_date_value(getattr(r, "used_for_date", None)) is None)
+    return {"available": available, "freezes": [ser_freeze(r) for r in rows]}
+
+@app.post("/gamification/streak-freezes/apply")
+def apply_freeze(body: FreezeApplyIn, user: User = Depends(get_current_user), db: Session = Depends(get_db)):
+    # Earn rule MVP: only via seven_streak achievement claim (see claim_achievement).
+    today = now_utc().date()
+    target = parse_date_value(body.date) if body and body.date else None
+    if target is None:
+        raise HTTPException(status_code=400, detail="invalid date")
+    if target >= today:
+        raise HTTPException(status_code=400, detail="can only apply freeze to a past date")
+    tasks = db.query(Task).filter(Task.user_id == user.id).all()
+    if any(t.completed_at and t.completed_at.date() == target for t in tasks):
+        raise HTTPException(status_code=400, detail="that day was already productive")
+    if target in freeze_dates(db, user.id):
+        raise HTTPException(status_code=400, detail="that day is already covered by a freeze")
+    unused = db.query(StreakFreeze).filter(StreakFreeze.user_id == user.id).all()
+    unused = [r for r in unused if parse_date_value(getattr(r, "used_for_date", None)) is None]
+    if not unused:
+        raise HTTPException(status_code=400, detail="no streak freezes available")
+    unused.sort(key=lambda r: (r.earned_at or datetime.min, r.id))
+    chosen = unused[0]
+    chosen.used_for_date = target
+    db.commit(); db.refresh(chosen)
+    current, _best, _prod = streak_values(db, user.id, None, today)
+    out = ser_freeze(chosen)
+    out.update({"applied": True, "date": target.isoformat(), "available": len(unused) - 1,
+                "streak_days": current, "current_streak": current})
+    return out
+
+@app.get("/gamification/rewards")
+def list_rewards(user: User = Depends(get_current_user), db: Session = Depends(get_db)):
+    _xp, lvl, _, _ = xp_meta(db, user.id)
+    owned_keys = {r.reward_key for r in db.query(UserReward).filter(UserReward.user_id == user.id).all()}
+    out = []
+    for r in REWARD_CATALOG:
+        out.append({"key": r["key"], "title": r["title"], "kind": r["kind"], "unlock_level": r["unlock_level"],
+                    "icon": r["icon"], "unlocked": lvl >= r["unlock_level"], "owned": r["key"] in owned_keys})
+    return {"rewards": out}
+
+@app.post("/gamification/rewards/{key}/claim")
+def claim_reward(key: str, user: User = Depends(get_current_user), db: Session = Depends(get_db)):
+    r = REWARD_BY_KEY.get(key)
+    if not r:
+        raise HTTPException(status_code=404, detail="reward not found")
+    _xp, lvl, _, _ = xp_meta(db, user.id)
+    if lvl < r["unlock_level"]:
+        raise HTTPException(status_code=400, detail="reward locked by level")
+    existing = db.query(UserReward).filter(UserReward.user_id == user.id, UserReward.reward_key == key).first()
+    already = existing is not None
+    if not existing:
+        db.add(UserReward(user_id=user.id, reward_key=key, claimed_at=now_utc()))
+        try:
+            db.commit()
+        except IntegrityError:
+            db.rollback()
+            already = True
+    return {"key": key, "title": r["title"], "kind": r["kind"], "unlock_level": r["unlock_level"],
+            "icon": r["icon"], "unlocked": True, "owned": True, "already_owned": already, "claimed": True}
 
 # export
 @app.get("/export")

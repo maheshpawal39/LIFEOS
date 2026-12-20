@@ -1,4 +1,4 @@
-from sqlalchemy import Column, Integer, String, Boolean, DateTime, ForeignKey, JSON, Text, UniqueConstraint
+from sqlalchemy import Column, Integer, String, Boolean, Date, DateTime, ForeignKey, JSON, Text, UniqueConstraint
 from sqlalchemy.orm import relationship
 from .database import Base
 import datetime
@@ -139,6 +139,24 @@ class XPTransaction(Base):
     reason = Column(String, nullable=False)
     idempotency_key = Column(String, unique=True, index=True, nullable=False)
     created_at = Column(DateTime, default=utcnow)
+
+
+class StreakFreeze(Base):
+    __tablename__ = "streak_freezes"
+    id = Column(Integer, primary_key=True, index=True)
+    user_id = Column(Integer, ForeignKey("users.id"), nullable=False, index=True)
+    source = Column(String, nullable=True)
+    earned_at = Column(DateTime, default=utcnow)
+    used_for_date = Column(Date, nullable=True)
+
+
+class UserReward(Base):
+    __tablename__ = "user_rewards"
+    id = Column(Integer, primary_key=True, index=True)
+    user_id = Column(Integer, ForeignKey("users.id"), nullable=False, index=True)
+    reward_key = Column(String, nullable=False)
+    claimed_at = Column(DateTime, default=utcnow)
+    __table_args__ = (UniqueConstraint("user_id", "reward_key", name="uq_user_reward"),)
 
 
 class Notification(Base):

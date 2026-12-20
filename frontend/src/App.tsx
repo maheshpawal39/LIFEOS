@@ -3,7 +3,7 @@ import {
   LayoutDashboard, ListTodo, CalendarDays, Timer, Target, ShieldCheck, BarChart3,
   Trophy, Settings as SettingsIcon, Bell, Sun, Rocket, LogOut, Menu, X, Zap, CheckCircle2, AlertTriangle,
 } from 'lucide-react';
-import { api, getToken, setToken } from './api';
+import { api, getToken, setToken, LEVELUP_EVENT } from './api';
 import type { User } from './types';
 import { AuthView } from './pages/AuthView';
 import { DashboardPage } from './pages/Dashboard';
@@ -16,6 +16,7 @@ import { AnalyticsPage } from './pages/Analytics';
 import { AchievementsPage } from './pages/Achievements';
 import { SettingsPage, type Theme } from './pages/SettingsPage';
 import { TaskFormModal, type TaskFormData } from './components/TaskFormModal';
+import { LevelUpModal, type LevelUpDetail } from './components/LevelUpModal';
 import { Btn, Card, Empty } from './components/ui';
 
 type Page = 'dashboard' | 'tasks' | 'calendar' | 'focus' | 'goals' | 'accountability' | 'analytics' | 'achievements' | 'settings';
@@ -28,11 +29,25 @@ const NAV: { key: Page; label: string; icon: React.ReactNode }[] = [
   { key: 'goals', label: 'Goals & Habits', icon: <Target size={18} /> },
   { key: 'accountability', label: 'Accountability', icon: <ShieldCheck size={18} /> },
   { key: 'analytics', label: 'Analytics', icon: <BarChart3 size={18} /> },
-  { key: 'achievements', label: 'Achievements', icon: <Trophy size={18} /> },
+  { key: 'achievements', label: 'Challenges & Rewards', icon: <Trophy size={18} /> },
   { key: 'settings', label: 'Settings', icon: <SettingsIcon size={18} /> },
 ];
 
 interface Toast { id: number; msg: string; kind: 'success' | 'error'; }
+
+function readLs(key: string): string {
+  try { return localStorage.getItem(key) ?? ''; } catch { return ''; }
+}
+
+/** Decorative avatar ring for an equipped frame reward (lifeos-frame). */
+function frameStyle(frame: string): React.CSSProperties {
+  switch (frame) {
+    case 'frame_bronze': return { border: '3px solid #d97706', boxShadow: '0 0 0 2px rgba(217,119,6,0.35)' };
+    case 'frame_violet': return { border: '3px solid #8b5cf6', boxShadow: '0 0 10px rgba(139,92,246,0.55)' };
+    case 'frame_gold': return { border: '3px solid #eab308', boxShadow: '0 0 10px rgba(234,179,8,0.6)' };
+    default: return {};
+  }
+}
 
 function initialTheme(): Theme {
   try { return localStorage.getItem('lifeos-theme') === 'futuristic' ? 'futuristic' : 'professional'; }
@@ -52,6 +67,9 @@ export default function App() {
   const [newTaskOpen, setNewTaskOpen] = useState(false);
   const [creating, setCreating] = useState(false);
   const [refreshSignal, setRefreshSignal] = useState(0);
+  const [levelUp, setLevelUp] = useState<LevelUpDetail | null>(null);
+  const [equippedTitle, setEquippedTitle] = useState<string>(() => readLs('lifeos-title'));
+  const [equippedFrame, setEquippedFrame] = useState<string>(() => readLs('lifeos-frame'));
   const toastId = useRef(0);
 
   const notify = useCallback((msg: string, kind: 'success' | 'error' = 'success') => {
@@ -61,6 +79,31 @@ export default function App() {
   }, []);
 
   const bumpRefresh = useCallback(() => setRefreshSignal((n) => n + 1), []);
+
+  // Level-up celebration: api.ts dispatches `lifeos-levelup` whenever any
+  // XP-awarding response carries leveled_up:true. Persisted in lifeos-level.
+  useEffect(() => {
+    const handler = (e: Event) => {
+      const detail = ((e as CustomEvent<LevelUpDetail>).detail ?? {}) as LevelUpDetail;
+      if (typeof detail.level === 'number') {
+        try { localStorage.setItem('lifeos-level', String(detail.level)); } catch { /* ignore */ }
+      }
+      setLevelUp({ level: detail.level, awarded_xp: detail.awarded_xp, total_xp: detail.total_xp });
+    };
+    window.addEventListener(LEVELUP_EVENT, handler);
+    return () => window.removeEventListener(LEVELUP_EVENT, handler);
+  }, []);
+
+  // Re-read equipped cosmetics + refetch XP/level whenever pages bump refresh
+  // (Game Hub equip/claim, task/focus completions), so sidebar/topbar stay fresh.
+  useEffect(() => {
+    setEquippedTitle(readLs('lifeos-title'));
+    setEquippedFrame(readLs('lifeos-frame'));
+    if (!token || refreshSignal === 0) return;
+    let cancelled = false;
+    api.me().then((me) => { if (!cancelled) setUser(me); }).catch(() => { /* keep last user */ });
+    return () => { cancelled = true; };
+  }, [refreshSignal, token]);
 
   // Theme → <html data-theme> + localStorage.
   useEffect(() => {
@@ -157,7 +200,7 @@ export default function App() {
       {/* Sidebar (desktop) */}
       <aside className="sticky top-0 hidden h-screen w-60 shrink-0 flex-col border-r p-4 lg:flex"
         style={{ background: 'var(--sidebar-bg)', borderColor: 'var(--card-border)', backdropFilter: 'blur(14px)' }}>
-        <SidebarNav page={page} go={(p) => setPage(p)} user={user} />
+        <SidebarNav page={page} go={(p) => setPage(p)} user={user} equippedTitle={equippedTitle} />
       </aside>
 
       {/* Mobile drawer */}
@@ -169,14 +212,14 @@ export default function App() {
               <span className="font-extrabold tracking-tight">LIFEOS</span>
               <button onClick={() => setSidebarOpen(false)} aria-label="Close menu"><X size={18} /></button>
             </div>
-            <SidebarNav page={page} go={(p) => { setPage(p); setSidebarOpen(false); }} user={user} />
+            <SidebarNav page={page} go={(p) => { setPage(p); setSidebarOpen(false); }} user={user} equippedTitle={equippedTitle} />
           </aside>
         </div>
       )}
 
       <div className="min-w-0 flex-1">
         <TopBar
-          theme={theme} setTheme={setThemeState} unread={unread} user={user}
+          theme={theme} setTheme={setThemeState} unread={unread} user={user} equippedTitle={equippedTitle} equippedFrame={equippedFrame}
           onMenu={() => setSidebarOpen(true)}
           onBell={() => { setNotifOpen((o) => !o); void loadUnread(); }}
           onLogout={logout}
@@ -219,7 +262,7 @@ export default function App() {
 
         <main className="mx-auto w-full max-w-7xl px-4 py-5 sm:px-6">
           {page === 'dashboard' && (
-            <DashboardPage onNavigate={setPage} onNewTask={() => setNewTaskOpen(true)} notify={notify} refreshSignal={refreshSignal} />
+            <DashboardPage onNavigate={setPage} onNewTask={() => setNewTaskOpen(true)} notify={notify} refreshSignal={refreshSignal} bumpRefresh={bumpRefresh} />
           )}
           {page === 'tasks' && <TasksPage notify={notify} bumpRefresh={bumpRefresh} />}
           {page === 'calendar' && <CalendarPage />}
@@ -227,7 +270,7 @@ export default function App() {
           {page === 'goals' && <GoalsHabitsPage notify={notify} />}
           {page === 'accountability' && <AccountabilityPage notify={notify} />}
           {page === 'analytics' && <AnalyticsPage />}
-          {page === 'achievements' && <AchievementsPage />}
+          {page === 'achievements' && <AchievementsPage notify={notify} bumpRefresh={bumpRefresh} />}
           {page === 'settings' && (
             <SettingsPage theme={theme} setTheme={setThemeState} onLogout={logout} notify={notify} />
           )}
@@ -238,11 +281,12 @@ export default function App() {
         <TaskFormModal onClose={() => setNewTaskOpen(false)} onSubmit={createTaskGlobal} busy={creating} />
       )}
       <ToastStack toasts={toasts} dismiss={(id) => setToasts((t) => t.filter((x) => x.id !== id))} />
+      {levelUp && <LevelUpModal detail={levelUp} onClose={() => setLevelUp(null)} />}
     </div>
   );
 }
 
-function SidebarNav({ page, go, user }: { page: Page; go: (p: Page) => void; user: User | null }) {
+function SidebarNav({ page, go, user, equippedTitle }: { page: Page; go: (p: Page) => void; user: User | null; equippedTitle: string }) {
   return (
     <div className="flex h-full flex-col">
       <div className="flex items-center gap-2 px-1 pb-5">
@@ -266,6 +310,9 @@ function SidebarNav({ page, go, user }: { page: Page; go: (p: Page) => void; use
       </nav>
       <div className="mt-auto rounded-xl p-3 text-xs leading-relaxed" style={{ background: 'var(--accent-soft)', color: 'var(--text-muted)' }}>
         <p className="font-bold" style={{ color: 'var(--text)' }}>{user?.name ?? user?.email ?? 'Signed in'}</p>
+        {equippedTitle && (
+          <p className="truncate text-[11px] font-extrabold uppercase tracking-wide" style={{ color: 'var(--accent)' }} title={equippedTitle}>{equippedTitle}</p>
+        )}
         {user && <p>{user.total_xp ?? 0} XP · Level {user.level ?? 1}</p>}
         <p className="mt-1">Press <kbd className="rounded px-1 font-bold" style={{ background: 'var(--card)', border: '1px solid var(--card-border)' }}>N</kbd> anywhere for a new task.</p>
       </div>
@@ -274,9 +321,10 @@ function SidebarNav({ page, go, user }: { page: Page; go: (p: Page) => void; use
 }
 
 function TopBar({
-  theme, setTheme, unread, user, onMenu, onBell, onLogout,
+  theme, setTheme, unread, user, equippedTitle, equippedFrame, onMenu, onBell, onLogout,
 }: {
   theme: Theme; setTheme: (t: Theme) => void; unread: number; user: User | null;
+  equippedTitle: string; equippedFrame: string;
   onMenu: () => void; onBell: () => void; onLogout: () => void;
 }) {
   const [now, setNow] = useState(() => new Date());
@@ -319,10 +367,15 @@ function TopBar({
           </button>
           <span className="hidden md:block text-right leading-tight">
             <span className="block max-w-[160px] truncate text-sm font-bold">{user?.name ?? user?.email ?? 'Account'}</span>
-            <span className="block text-[11px]" style={{ color: 'var(--text-muted)' }}>{user?.email ?? ''}</span>
+            {equippedTitle ? (
+              <span className="block max-w-[160px] truncate text-[11px] font-bold uppercase tracking-wide" style={{ color: 'var(--accent)' }} title={user?.email ?? ''}>{equippedTitle}</span>
+            ) : (
+              <span className="block text-[11px]" style={{ color: 'var(--text-muted)' }}>{user?.email ?? ''}</span>
+            )}
           </span>
           <span className="flex h-9 w-9 items-center justify-center rounded-full text-sm font-extrabold text-white"
-            style={{ background: 'linear-gradient(135deg, var(--accent), var(--accent-2))' }} title={user?.email ?? ''}>{initials}</span>
+            style={{ background: 'linear-gradient(135deg, var(--accent), var(--accent-2))', ...frameStyle(equippedFrame) }}
+            title={user?.email ?? ''}>{initials}</span>
           <button onClick={onLogout} aria-label="Log out" title="Log out" className="rounded-full border p-2 transition hover:opacity-80"
             style={{ borderColor: 'var(--card-border)', color: 'var(--text)' }}><LogOut size={17} /></button>
         </div>

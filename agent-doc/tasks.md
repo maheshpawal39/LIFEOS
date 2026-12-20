@@ -35,9 +35,9 @@ Blocked by: None (spec frozen)
 - Verification: `cd frontend && npm run build` green (dev server 5173 already running HMR par — dusra dev server mat chalana)
 
 ## Checkpoint 2: Phase 5 integration
-- [ ] Backend tests pass (old 11 + new)
-- [ ] Frontend build passes
-- [ ] E2E smoke on temp DB: complete tasks → challenge progress → claim XP once → achievement claim → freeze apply fixes streak → reward claim locked/unlocked → level-up signal
+- [x] Backend tests pass (old 11 + new 17 = 28, chief re-run; incl. chief fix: picked-only challenge claim guard + dynamic tests)
+- [x] Frontend build passes (chief re-run green)
+- [x] E2E smoke on temp DB: 16/16 — challenge claim once (+40 on_time_1), non-picked claim 400, achievement claim once, locked achievement/reward 400, freeze-apply-no-freeze 400, missions/records shapes, dashboard backward-compat. Live backend restarted on :8000 with Phase 5 code (gamification route 401-no-token confirmed, not 404)
 
 ### Task 5: Final review + fix pass
 Blocked by: Task 3, Task 4, Checkpoint 2
