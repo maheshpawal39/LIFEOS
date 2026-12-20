@@ -18,9 +18,9 @@ Blocked by: None (contract frozen in api.md)
 - Verification: `cd frontend && npm install && npm run build`
 
 ## Checkpoint 1: Integration
-- [ ] Backend tests pass on `agent-dev`
-- [ ] Frontend build passes on `agent-dev`
-- [ ] End-to-end smoke: register → create task w/ past deadline + rule → /dashboard triggers consequence once → complete task → XP up once → timer start/pause/resume survives reload
+- [x] Backend tests pass on `agent-dev` (11 passed, chief re-run)
+- [x] Frontend build passes on `agent-dev` (chief re-run, green)
+- [x] End-to-end smoke: register → create task w/ past deadline + rule → evaluate triggers consequence once (2nd evaluate no-op, −25 XP) → complete twice XP once (+30) → timer start/pause/resume + active-session recovery → dashboard consistent (13/13, real HTTP on temp DB)
 
 ### Task 3: Final review + fix pass
 Blocked by: Task 1, Task 2, Checkpoint 1

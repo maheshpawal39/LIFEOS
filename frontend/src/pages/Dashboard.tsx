@@ -1,0 +1,232 @@
+import { useCallback, useEffect, useState } from 'react';
+import { Flame, Zap, Target, Clock3, Plus, Play, CalendarClock, AlertTriangle, CheckCircle2 } from 'lucide-react';
+import { api } from '../api';
+import type { Dashboard as DashData, Task } from '../types';
+import { Card, Empty, Spinner, PriorityBadge } from '../components/ui';
+import { ProgressRing, WeeklyBars } from '../components/charts';
+import { FocusTimer } from '../components/FocusTimer';
+
+type Notify = (msg: string, kind?: 'success' | 'error') => void;
+type Page = 'dashboard' | 'tasks' | 'calendar' | 'focus' | 'goals' | 'accountability' | 'analytics' | 'achievements' | 'settings';
+
+function todayStr(): string {
+  const d = new Date();
+  const pad = (n: number) => String(n).padStart(2, '0');
+  return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}`;
+}
+
+export function DashboardPage({
+  onNavigate, onNewTask, notify, refreshSignal,
+}: {
+  onNavigate: (p: Page) => void;
+  onNewTask: () => void;
+  notify: Notify;
+  refreshSignal: number;
+}) {
+  const [data, setData] = useState<DashData | null>(null);
+  const [tasks, setTasks] = useState<Task[]>([]);
+  const [loading, setLoading] = useState(true);
+  const [error, setError] = useState('');
+  const [justDone, setJustDone] = useState<Set<number>>(new Set());
+
+  const load = useCallback(async () => {
+    setError('');
+    try {
+      const [d, t] = await Promise.all([api.dashboard(), api.listTasks()]);
+      setData(d);
+      setTasks(t);
+    } catch (e) {
+      setError(e instanceof Error ? e.message : 'Failed to load dashboard');
+    } finally { setLoading(false); }
+  }, []);
+
+  useEffect(() => { void load(); }, [load, refreshSignal]);
+
+  async function toggleComplete(task: Task) {
+    try {
+      const res = await api.completeTask(task.id);
+      setJustDone((s) => new Set(s).add(task.id));
+      setTasks((ts) => ts.map((t) => (t.id === task.id ? { ...t, status: 'completed' as const } : t)));
+      const xp = res.awarded_xp ?? res.xp_awarded;
+      notify(xp ? `Completed “${task.title}” — +${xp} XP` : `Completed “${task.title}”`);
+      void load();
+    } catch (e) {
+      notify(e instanceof Error ? e.message : 'Could not complete task', 'error');
+    }
+  }
+
+  if (loading) return <Spinner label="Loading your dashboard…" />;
+  if (error || !data) {
+    return (
+      <Card className="text-center">
+        <p className="font-semibold" style={{ color: 'var(--danger)' }}>{error || 'No data'}</p>
+        <p className="mt-1 text-sm" style={{ color: 'var(--text-muted)' }}>Make sure the backend is running at {api.base}.</p>
+        <button onClick={load} className="mt-3 font-bold underline" style={{ color: 'var(--accent)' }}>Retry</button>
+      </Card>
+    );
+  }
+
+  const todayId = todayStr();
+  const todaysTasks = tasks.filter((t) => {
+    if (t.status === 'cancelled') return false;
+    const day = (t.deadline ?? t.start_date ?? '').slice(0, 10);
+    return day === todayId || (t.deadline && new Date(t.deadline).getTime() < Date.now() && t.status !== 'completed');
+  });
+  const levelPct = Math.max(0, Math.min(100, (data.level_progress ?? 0) <= 1 ? (data.level_progress ?? 0) * 100 : data.level_progress));
+  const prodPct = Math.max(0, Math.min(100, data.productivity_score ?? 0));
+
+  return (
+    <div className="space-y-5 fade-up">
+      <div className="flex flex-wrap items-end justify-between gap-3">
+        <div>
+          <h2 className="text-2xl font-extrabold tracking-tight">Dashboard</h2>
+          <p className="text-sm" style={{ color: 'var(--text-muted)' }}>
+            {new Date().toLocaleDateString(undefined, { weekday: 'long', month: 'long', day: 'numeric' })} — let&apos;s make today count.
+          </p>
+        </div>
+        {data.overdue.length > 0 && (
+          <button onClick={() => onNavigate('accountability')}
+            className="inline-flex items-center gap-1.5 rounded-full px-3 py-1.5 text-xs font-bold"
+            style={{ background: 'color-mix(in srgb, var(--danger) 14%, transparent)', color: 'var(--danger)', border: '1px solid color-mix(in srgb, var(--danger) 40%, transparent)' }}>
+            <AlertTriangle size={13} /> {data.overdue.length} overdue — check accountability
+          </button>
+        )}
+      </div>
+
+      <div className="grid gap-5 lg:grid-cols-3">
+        <Card className="lg:col-span-1">
+          <h3 className="mb-3 flex items-center gap-2 text-sm font-bold uppercase tracking-wide" style={{ color: 'var(--text-muted)' }}>
+            <Clock3 size={15} style={{ color: 'var(--accent)' }} /> Focus Timer
+          </h3>
+          <FocusTimer size={190} onChanged={load} tasks={tasks} />
+        </Card>
+
+        <div className="grid gap-5 sm:grid-cols-2 lg:col-span-2">
+          <Card className="flex flex-col items-center justify-center text-center">
+            <h3 className="mb-2 flex items-center gap-2 text-sm font-bold uppercase tracking-wide self-start" style={{ color: 'var(--text-muted)' }}>
+              <Target size={15} style={{ color: 'var(--accent)' }} /> Productivity Score
+            </h3>
+            <ProgressRing pct={prodPct} size={150} stroke={13}>
+              <div className="text-3xl font-extrabold">{Math.round(prodPct)}%</div>
+              <div className="text-[11px] font-semibold" style={{ color: 'var(--text-muted)' }}>today</div>
+            </ProgressRing>
+            <p className="mt-2 text-xs" style={{ color: 'var(--text-muted)' }}>
+              {data.today.done}/{data.today.total} tasks done today
+            </p>
+          </Card>
+
+          <Card>
+            <h3 className="mb-3 flex items-center gap-2 text-sm font-bold uppercase tracking-wide" style={{ color: 'var(--text-muted)' }}>
+              <Zap size={15} style={{ color: 'var(--accent)' }} /> XP &amp; Level
+            </h3>
+            <div className="flex items-baseline gap-2">
+              <span className="text-4xl font-extrabold">{data.total_xp}</span>
+              <span className="text-sm font-semibold" style={{ color: 'var(--text-muted)' }}>XP · Level {data.level}</span>
+            </div>
+            <div className="mt-3 h-2.5 overflow-hidden rounded-full" style={{ background: 'var(--ring-track)' }}>
+              <div className="h-full rounded-full transition-all duration-700"
+                style={{ width: `${levelPct}%`, background: 'linear-gradient(90deg, var(--accent), var(--accent-2))' }} />
+            </div>
+            <p className="mt-2 text-xs" style={{ color: 'var(--text-muted)' }}>
+              {data.xp_to_next_level} XP to level {data.level + 1}
+            </p>
+            <div className="mt-4 grid grid-cols-2 gap-3">
+              <div className="rounded-xl p-3" style={{ background: 'var(--accent-soft)' }}>
+                <div className="flex items-center gap-1.5 text-xs font-bold uppercase tracking-wide" style={{ color: 'var(--text-muted)' }}>
+                  <Flame size={14} style={{ color: 'var(--warning)' }} /> Streak
+                </div>
+                <div className="mt-1 text-2xl font-extrabold">{data.streak_days} <span className="text-sm font-semibold" style={{ color: 'var(--text-muted)' }}>days</span></div>
+              </div>
+              <div className="rounded-xl p-3" style={{ background: 'var(--accent-soft)' }}>
+                <div className="flex items-center gap-1.5 text-xs font-bold uppercase tracking-wide" style={{ color: 'var(--text-muted)' }}>
+                  <Clock3 size={14} style={{ color: 'var(--accent)' }} /> Focus today
+                </div>
+                <div className="mt-1 text-2xl font-extrabold">{data.focus_minutes_today} <span className="text-sm font-semibold" style={{ color: 'var(--text-muted)' }}>min</span></div>
+              </div>
+            </div>
+          </Card>
+
+          <Card className="sm:col-span-2">
+            <div className="mb-2 flex items-center justify-between">
+              <h3 className="text-sm font-bold uppercase tracking-wide" style={{ color: 'var(--text-muted)' }}>Today&apos;s Tasks</h3>
+              <button onClick={() => onNavigate('tasks')} className="text-xs font-bold" style={{ color: 'var(--accent)' }}>View all →</button>
+            </div>
+            {todaysTasks.length === 0 ? (
+              <Empty text="Nothing due today. Add a task with (+ New Task) or press N." />
+            ) : (
+              <ul className="divide-y" style={{ borderColor: 'var(--card-border)' }}>
+                {todaysTasks.slice(0, 8).map((t) => {
+                  const done = t.status === 'completed' || justDone.has(t.id);
+                  const overdue = !done && t.deadline && new Date(t.deadline).getTime() < Date.now();
+                  return (
+                    <li key={t.id} className="flex items-center gap-3 py-2.5">
+                      <input type="checkbox" checked={done} disabled={done}
+                        onChange={() => toggleComplete(t)} className="h-4.5 w-4.5 shrink-0 cursor-pointer"
+                        style={{ width: 18, height: 18 }} aria-label={`Complete ${t.title}`} />
+                      <span className={`flex-1 text-sm font-medium ${done ? 'strike-anim' : ''}`}
+                        style={done ? { color: 'var(--text-muted)' } : overdue ? { color: 'var(--danger)' } : undefined}>
+                        {t.title}
+                      </span>
+                      <PriorityBadge p={t.priority} />
+                      {overdue && <span className="text-[11px] font-bold" style={{ color: 'var(--danger)' }}>overdue</span>}
+                      {done && <CheckCircle2 size={16} style={{ color: 'var(--success)' }} />}
+                    </li>
+                  );
+                })}
+              </ul>
+            )}
+          </Card>
+        </div>
+      </div>
+
+      <div className="grid gap-5 lg:grid-cols-3">
+        <Card>
+          <h3 className="mb-3 flex items-center gap-2 text-sm font-bold uppercase tracking-wide" style={{ color: 'var(--text-muted)' }}>
+            <CalendarClock size={15} style={{ color: 'var(--accent)' }} /> Upcoming Deadlines
+          </h3>
+          {data.upcoming_deadlines.length === 0 ? <Empty text="No upcoming deadlines." /> : (
+            <ul className="space-y-2.5">
+              {data.upcoming_deadlines.map((t) => (
+                <li key={t.id} className="flex items-center justify-between gap-2">
+                  <div className="min-w-0">
+                    <p className="truncate text-sm font-semibold">{t.title}</p>
+                    <p className="text-xs" style={{ color: 'var(--text-muted)' }}>
+                      {t.deadline ? new Date(t.deadline).toLocaleString(undefined, { month: 'short', day: 'numeric', hour: 'numeric', minute: '2-digit' }) : 'No deadline'}
+                    </p>
+                  </div>
+                  <PriorityBadge p={t.priority} />
+                </li>
+              ))}
+            </ul>
+          )}
+        </Card>
+
+        <Card className="lg:col-span-1">
+          <h3 className="mb-3 text-sm font-bold uppercase tracking-wide" style={{ color: 'var(--text-muted)' }}>This Week</h3>
+          <WeeklyBars data={data.weekly} />
+        </Card>
+
+        <Card>
+          <h3 className="mb-3 text-sm font-bold uppercase tracking-wide" style={{ color: 'var(--text-muted)' }}>Quick Actions</h3>
+          <div className="flex flex-col gap-2">
+            <button onClick={onNewTask}
+              className="flex items-center gap-2 rounded-xl px-4 py-3 text-sm font-bold text-white transition hover:opacity-90 active:scale-[0.99]"
+              style={{ background: 'linear-gradient(135deg, var(--accent), var(--accent-2))', boxShadow: 'var(--glow)' }}>
+              <Plus size={16} /> New Task <kbd className="ml-auto rounded px-1.5 py-0.5 text-[10px] font-bold" style={{ background: 'rgba(255,255,255,0.25)' }}>N</kbd>
+            </button>
+            <button onClick={() => onNavigate('focus')}
+              className="flex items-center gap-2 rounded-xl border px-4 py-3 text-sm font-bold transition hover:opacity-80 active:scale-[0.99]"
+              style={{ borderColor: 'var(--card-border)', color: 'var(--text)' }}>
+              <Play size={16} style={{ color: 'var(--accent)' }} /> Start Focus
+            </button>
+            <button onClick={() => onNavigate('analytics')}
+              className="flex items-center gap-2 rounded-xl border px-4 py-3 text-sm font-bold transition hover:opacity-80 active:scale-[0.99]"
+              style={{ borderColor: 'var(--card-border)', color: 'var(--text)' }}>
+              <Target size={16} style={{ color: 'var(--accent)' }} /> View Analytics
+            </button>
+          </div>
+        </Card>
+      </div>
+    </div>
+  );
+}
