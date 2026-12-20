@@ -6,6 +6,10 @@ from sqlalchemy.orm import declarative_base, sessionmaker
 import tempfile as _tempfile
 _default_sqlite = f"sqlite:///{_tempfile.gettempdir()}/lifeos.db" if os.environ.get("VERCEL") else "sqlite:///./lifeos.db"
 DATABASE_URL = os.environ.get("DATABASE_URL", _default_sqlite)
+# Neon/Vercel marketplace URLs may use postgresql+psycopg:// (v3) or plain
+# postgresql:// — unify on psycopg v3 (installed via requirements).
+if DATABASE_URL.startswith("postgresql://"):
+    DATABASE_URL = DATABASE_URL.replace("postgresql://", "postgresql+psycopg://", 1)
 
 if DATABASE_URL.startswith("sqlite"):
     _engine_kwargs = {"connect_args": {"check_same_thread": False}}
