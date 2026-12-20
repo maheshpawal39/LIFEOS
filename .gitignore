@@ -7,3 +7,4 @@ __pycache__/
 lifeos.db
 .env
 .DS_Store
+.vercel/

@@ -2,7 +2,10 @@ import os
 from sqlalchemy import create_engine, text
 from sqlalchemy.orm import declarative_base, sessionmaker
 
-DATABASE_URL = os.environ.get("DATABASE_URL", "sqlite:///./lifeos.db")
+# Vercel serverless: only /tmp is writable (ephemeral demo DB); local dev: ./lifeos.db
+import tempfile as _tempfile
+_default_sqlite = f"sqlite:///{_tempfile.gettempdir()}/lifeos.db" if os.environ.get("VERCEL") else "sqlite:///./lifeos.db"
+DATABASE_URL = os.environ.get("DATABASE_URL", _default_sqlite)
 
 connect_args = {"check_same_thread": False} if DATABASE_URL.startswith("sqlite") else {}
 engine = create_engine(DATABASE_URL, connect_args=connect_args)
