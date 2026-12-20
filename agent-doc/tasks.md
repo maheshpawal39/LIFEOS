@@ -70,7 +70,7 @@ Blocked by: Task 6, Task 7, Checkpoint 3
 - [x] GitHub: repo `maheshpawal39/LIFEOS` (public) created via gh; `main` (default) + `agent-dev` pushed @ b40906e → 5799708
 - [x] Vercel Option A (demo, Mahesh-selected): frontend static + backend serverless `/api` function (api/index.py prefix-strip), SQLite on /tmp (EPHEMERAL — data resets on cold start/redeploy), JWT secret in Vercel env. Fix applied: `"framework": null` (FastAPI preset was hijacking all routes + skipping static build; deps then installed from root requirements).
 - [x] Prod verify: https://lifeos-ruddy-mu.vercel.app → / 200 LIFEOS, /api/health ok, register 201, task create 201, dashboard 200
-- [ ] Proper permanent hosting (Render+Neon Postgres) — jab Mahesh bole; tab DATABASE_URL postgres + psycopg2-binary add hoga
+- [x] Proper permanent hosting = **SVGI ERP pattern** (Mahesh ne bola "same way"): Vercel Services (frontend vite + api Docker container, backend/Dockerfile uvicorn server:app prefix-strip), **Neon PostgreSQL** `lifeos-db` provisioned via Vercel Marketplace (`vercel install neon`), DATABASE_URL=unpooled, psycopg v3. Prod-verified + persistence proven across redeploy (login+task survive). Supersedes Option A /tmp demo.
 - AI on Vercel: OFF (no key set there — rules coach only; same as local until valid key provided)
 
 ## Out of scope (later phases)
