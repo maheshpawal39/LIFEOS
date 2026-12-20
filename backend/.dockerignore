@@ -1,0 +1,8 @@
+.venv
+__pycache__
+*.pyc
+.pytest_cache
+lifeos.db
+lifeos.db-journal
+.env
+tests

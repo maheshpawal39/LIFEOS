@@ -7,8 +7,17 @@ import tempfile as _tempfile
 _default_sqlite = f"sqlite:///{_tempfile.gettempdir()}/lifeos.db" if os.environ.get("VERCEL") else "sqlite:///./lifeos.db"
 DATABASE_URL = os.environ.get("DATABASE_URL", _default_sqlite)
 
-connect_args = {"check_same_thread": False} if DATABASE_URL.startswith("sqlite") else {}
-engine = create_engine(DATABASE_URL, connect_args=connect_args)
+if DATABASE_URL.startswith("sqlite"):
+    _engine_kwargs = {"connect_args": {"check_same_thread": False}}
+else:
+    # Postgres (Neon): small pool like SVGI ERP (serverless/container scaling),
+    # pre-ping so stale pooled connections don't surface as 500s.
+    _engine_kwargs = {
+        "pool_pre_ping": True,
+        "pool_size": int(os.environ.get("LIFEOS_PG_POOL_SIZE", "2")),
+        "max_overflow": int(os.environ.get("LIFEOS_PG_MAX_OVERFLOW", "2")),
+    }
+engine = create_engine(DATABASE_URL, **_engine_kwargs)
 SessionLocal = sessionmaker(autocommit=False, autoflush=False, bind=engine)
 Base = declarative_base()
 

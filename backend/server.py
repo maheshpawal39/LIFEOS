@@ -1,15 +1,11 @@
-"""Vercel serverless entrypoint for the LIFEOS FastAPI backend.
+"""Container entrypoint (Dockerfile CMD: uvicorn server:app).
 
-Vercel rewrites /api/* to this function (see vercel.json). The backend's own
-routes live at /auth, /tasks, ... so we strip the /api prefix from the ASGI
-scope before handing off to FastAPI.
+Vercel Services rewrites /api/* to this backend service. LIFEOS FastAPI
+routes live at /auth, /tasks, ... (no /api prefix), so strip the prefix
+here — same trick the old Vercel serverless wrapper used. Local dev
+(localhost:8000/auth/...) is unaffected: no prefix, no strip.
 """
-import os
-import sys
-
-sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "backend"))
-
-from app.main import app as _fastapi_app  # noqa: E402
+from app.main import app as _fastapi_app
 
 
 class _StripApiPrefix:
