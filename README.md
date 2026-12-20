@@ -15,8 +15,10 @@ cd backend
 python -m venv .venv
 .\.venv\Scripts\Activate.ps1
 pip install -r requirements.txt
-uvicorn app.main:app --reload --port 8000
+uvicorn app.main:app --reload --port 8000 --env-file .env
 ```
+
+AI Coach: copy `backend/.env.example` → `backend/.env` and set `LIFEOS_AI_API_KEY` (any OpenAI-compatible provider; free options listed in the example file). Without a key the coach runs on deterministic rules only — same insights, no 1-line LLM summary, zero network calls. `.env` is gitignored; never commit keys.
 
 Frontend (React + TypeScript + Vite):
 ```powershell

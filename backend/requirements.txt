@@ -5,3 +5,4 @@ pydantic
 PyJWT
 pytest
 httpx
+python-dotenv

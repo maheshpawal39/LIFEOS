@@ -1919,7 +1919,7 @@ def coach_insights(user: User = Depends(get_current_user), db: Session = Depends
                           {"role": "user", "content": "User stats (JSON): " + json.dumps(payload)},
                       ],
                       "temperature": 0.3},
-                timeout=5.0)
+                timeout=float(os.environ.get("LIFEOS_AI_TIMEOUT") or "8"))
             resp.raise_for_status()
             text = ((resp.json() or {}).get("choices") or [{}])[0].get("message", {}).get("content") or ""
             text = str(text).strip()
